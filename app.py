@@ -58,7 +58,9 @@ with col1:
     tipo = st.selectbox("1. Tipo de diagnóstico (plantilla FUR)", list(fc.PLANTILLAS),
                         format_func=lambda k: fc.PLANTILLAS[k][0])
 with col2:
-    archivo = st.file_uploader("2. Suba el estado de avance", type=["docx", "pdf", "txt", "doc", "odt", "rtf"])
+    archivos = st.file_uploader("2. Suba el estado de avance y los demás informes (puede elegir varios: "
+                                "psicológico, fonoaudiológico, pedagógico...)",
+                                type=["docx", "pdf", "txt", "doc", "odt", "rtf"], accept_multiple_files=True)
 
 ruta = fc.CARPETA_PLANTILLAS / fc.PLANTILLAS[tipo][1]
 
@@ -70,18 +72,23 @@ def campos_de(ruta_str):
 
 campos = campos_de(str(ruta))
 
-if st.button("3. Generar apartados del FUR", type="primary", disabled=archivo is None):
-    try:
-        ea = fc.extraer_estado_avance(archivo.name, archivo.getvalue())
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo leer el archivo: {e}")
+if st.button("3. Generar apartados del FUR", type="primary", disabled=not archivos):
+    leidos = []
+    for archivo in archivos:
+        try:
+            leidos.append(fc.extraer_estado_avance(archivo.name, archivo.getvalue()))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo leer «{archivo.name}»: {e}")
+    if not leidos:
         st.stop()
+    ea = fc.unir_estados(leidos)
     valores = fc.proponer_valores(campos, ea)
+    profesionales = fc.completar_reglas(campos, ea, valores, tipo, n_archivos=len(leidos))
     for c in campos:  # año actual por defecto
         if c.clave == "anio" and c.idx not in valores:
             a = str(dt.date.today().year)
             valores[c.idx] = a[2:] if fc.norm(c.etiqueta).endswith(" 20") else a
-    st.session_state.update(ea=ea, propuestos=valores, tipo_generado=tipo, archivo_nombre=archivo.name,
+    st.session_state.update(ea=ea, propuestos=valores, tipo_generado=tipo, profesionales=profesionales,
                             doc_listo=None, doc_error=None)
     for k in [k for k in st.session_state if str(k).startswith("f_")]:
         del st.session_state[k]
@@ -103,7 +110,15 @@ m1.metric("Campos de texto completados", f"{len(llenos)} de {len(textos)}")
 m2.metric("Datos de identificación", f"{sum(1 for c in ident if propuestos.get(c.idx))} de {len(ident)}")
 m3.metric("Apartados de desarrollo", f"{sum(1 for c in largos if propuestos.get(c.idx))} de {len(largos)}")
 
-with st.expander("Ver texto extraído del estado de avance (para copiar y pegar)"):
+profs = st.session_state.get("profesionales") or []
+if profs:
+    st.success("Profesionales encontrados en los documentos: "
+               + "; ".join(f"{p.nombre} ({p.profesion})" for p in profs))
+else:
+    st.info("No se encontraron nombres de profesionales en los documentos. Puede escribirlos en la tabla "
+            "«Profesionales que han participado».")
+
+with st.expander("Ver texto extraído de los documentos (para copiar y pegar)"):
     for ap in ea.apartados:
         st.markdown(f"**{ap.titulo}**")
         st.text(ap.contenido)
@@ -127,7 +142,8 @@ for sec, cs in secciones.items():
         for c in vis:
             key = f"f_{c.idx}"
             if c.tipo == "casilla":
-                st.checkbox(c.etiqueta, key=key, value=False)
+                st.checkbox(("🟢 " if propuestos.get(c.idx) else "") + c.etiqueta, key=key,
+                            value=bool(propuestos.get(c.idx)))
                 continue
             v = propuestos.get(c.idx, "")
             marca = "🟢" if v else "⚪"
@@ -143,7 +159,7 @@ for c in campos:
     key = f"f_{c.idx}"
     if key in st.session_state:
         valores_finales[c.idx] = st.session_state[key]
-    elif c.tipo == "texto" and propuestos.get(c.idx):
+    elif propuestos.get(c.idx):
         valores_finales[c.idx] = propuestos[c.idx]
 
 nombre_est = next((valores_finales.get(c.idx) for c in campos if c.clave == "nombre_estudiante"

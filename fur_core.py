@@ -84,6 +84,8 @@ class Campo:
     contexto: str = ""  # texto extra para clasificar (fila de arriba, etc.)
     largo: bool = False  # respuesta extensa
     clave: str | None = None  # dato de identificación reconocido (nombre, run...)
+    fila_prof: str | None = None  # fila de la tabla "profesionales que han participado"
+    col_prof: int = -1  # 0 nombre, 1 profesión/cargo, 2 fono/e-mail, 3 registro
 
 
 def _grilla(tbl):
@@ -133,6 +135,10 @@ def leer_campos(ruta_plantilla) -> list[Campo]:
     campos: list[Campo] = []
     seccion_actual = ""
     tbl_previa = None
+    tablas = list(body.iter(W + "tbl"))
+    idx_tabla = {id(t): k for k, t in enumerate(tablas)}
+    es_tabla_prof = {id(t): ("nombre completo" in norm(texto_de(t)) and "registro profesional" in norm(texto_de(t)))
+                     for t in tablas}
 
     for i, fc in enumerate(_comienzos(body)):
         ff = fc.find(W + "ffData")
@@ -162,6 +168,12 @@ def leer_campos(ruta_plantilla) -> list[Campo]:
         etiqueta = etiqueta or seccion_actual or f"Campo {i + 1}"
         c = Campo(i, tipo, etiqueta[:220], seccion_actual[:140], contexto[:300])
         c.largo = tipo == "texto" and _es_largo(c)
+        if tipo == "texto" and tbl is not None and es_tabla_prof.get(id(tbl)):
+            tr = ancestro(fc, W + "tr")
+            textos_fila = [x for x in _comienzos(tr) if x.find(W + "ffData/" + W + "checkBox") is None]
+            c.fila_prof = f"{idx_tabla[id(tbl)]}-{list(tbl.findall(W + 'tr')).index(tr)}"
+            c.col_prof = next(k for k, x in enumerate(textos_fila) if x is fc)
+            c.largo = False
         campos.append(c)
 
     _asignar_claves(campos)
@@ -1088,3 +1100,183 @@ def rellenar_doc_con_word(tipo: str, campos: list[Campo], valores: dict[int, obj
             err = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
             raise RuntimeError(err[-400:] or "Word no generó el archivo")
         return salida.read_bytes()
+
+
+# --------------------------------------------------------------------------- reglas del colegio
+ESTABLECIMIENTO = "Escuela República de Grecia"
+PROFESION_RESPONSABLE = "Educadora Diferencial"
+
+TITULOS_PROF = [
+    (r"educador[a]?s? diferencial(?:es)?|profesor[a]? diferencial|profesor[a]? de educaci[oó]n diferencial",
+     "Educadora Diferencial"),
+    (r"psic[oó]log[oa]", "Psicólogo/a"),
+    (r"fonoaudi[oó]log[oa]", "Fonoaudiólogo/a"),
+    (r"psicopedagog[oa]", "Psicopedagogo/a"),
+    (r"terapeuta ocupacional", "Terapeuta Ocupacional"),
+    (r"kinesi[oó]log[oa]", "Kinesiólogo/a"),
+    (r"asistente social|trabajador[a]? social", "Trabajador/a Social"),
+    (r"neur[oó]log[oa](?: infantil)?", "Neurólogo/a"),
+    (r"psiquiatra(?: infantil)?", "Psiquiatra"),
+    (r"m[eé]dic[oa](?: general| pediatra)?|pediatra", "Médico/a"),
+    (r"profesor[a]? jefe|docente de aula|profesor[a]? de aula|profesor[a]? de asignatura", "Profesor/a de aula"),
+    (r"coordinador[a]? (?:del? )?pie", "Coordinador/a PIE"),
+]
+_NOMBRE = r"((?:[A-ZÁÉÍÓÚÑ][a-záéíóúñü]+|[A-ZÁÉÍÓÚÑ]\.)(?:\s+(?:de(?:l| la| los)?\s+)?(?:[A-ZÁÉÍÓÚÑ][a-záéíóúñü]+|[A-ZÁÉÍÓÚÑ]\.)){1,5})"
+
+
+@dataclass
+class Profesional:
+    nombre: str
+    profesion: str
+    contacto: str = ""
+    registro: str = ""
+
+
+def _profesion_de(texto: str) -> str | None:
+    n = texto.lower()
+    for pat, nombre in TITULOS_PROF:
+        if re.search(r"\b(?:" + pat + r")", n):
+            return nombre
+    return None
+
+
+def extraer_profesionales(texto: str) -> list[Profesional]:
+    """Busca profesionales nombrados en los documentos (psicóloga, fonoaudióloga, educadora diferencial...)."""
+    encontrados: list[Profesional] = []
+    vistos: set[str] = set()
+    lineas = texto.splitlines()
+    titulos = "|".join(p for p, _ in TITULOS_PROF)
+
+    def agregar(nombre, profesion, linea):
+        nombre = limpiar(nombre)
+        palabras = nombre.split()
+        if len(palabras) < 2 or norm(nombre) in vistos:
+            return
+        if _profesion_de(nombre) or re.search(r"\b(estudiante|alumn|informe|apoyo|escuela|colegio)", norm(nombre)):
+            return
+        vistos.add(norm(nombre))
+        mail = re.search(r"[\w\.\-]+@[\w\.\-]+\.\w+", linea)
+        fono = re.search(r"\+?\d[\d\s]{7,}\d", linea)
+        reg = re.search(r"(?:registro|reg\.)(?:\s+(?:sis|profesional|superintendencia))?\s*(?:n[°º]\.?)?\s*[:\-]?\s*(\d[\d\.\-]{3,})",
+                        linea, re.I)
+        contacto = " / ".join(x.group(0).strip() for x in (fono, mail) if x)
+        encontrados.append(Profesional(nombre, profesion, contacto, reg.group(1) if reg else ""))
+
+    for k, linea in enumerate(lineas):
+        # "Psicóloga: Ana Pérez Soto"
+        m = re.search(rf"(?i:\b({titulos}))(?:\s*\(a\))?(?:\s+(?:responsable|tratante|del? pie))?\s*[:\-–]\s*{_NOMBRE}", linea)
+        if m:
+            agregar(m.group(2), _profesion_de(m.group(1)), linea)
+        # "Ana Pérez Soto, Psicóloga" / "Ana Pérez Soto – Fonoaudióloga" / "Ana Pérez (Psicóloga)"
+        for m in re.finditer(rf"{_NOMBRE}\s*(?:,|–|-|\(|/)\s*(?i:({titulos}))", linea):
+            agregar(m.group(1), _profesion_de(m.group(2)), linea)
+        # "Profesional responsable: X" + "Profesión: Y"
+        m = re.search(rf"(?i:profesional(?: responsable)?|elaborado por|responsable)\s*[:\-]\s*{_NOMBRE}", linea)
+        if m:
+            prof = None
+            for ln in lineas[k:k + 4]:
+                mm = re.search(r"(?i:profesi[oó]n|especialidad|cargo)\s*[:\-]\s*(.+)", ln)
+                if mm and _profesion_de(mm.group(1)):
+                    prof = _profesion_de(mm.group(1))
+                    break
+            agregar(m.group(1), prof or PROFESION_RESPONSABLE, " ".join(lineas[k:k + 6]))
+    # la educadora diferencial (rol de quien completa) va primero
+    encontrados.sort(key=lambda p: 0 if p.profesion == "Educadora Diferencial" else 1)
+    return encontrados
+
+
+CASILLAS_DIAG = {
+    "DEA": r"dificultad especifica del aprendizaje",
+    "DI": r"^discapacidad intelectual",
+    "FIL": r"funcionamiento intelectual limitrofe",
+    "TDA": r"deficit atencional|trastorno por deficit",
+    "TEA": r"^trastorno del espectro autista",
+    "TL": r"trastorno especifico del lenguaje|trastorno del lenguaje",
+}
+
+
+def completar_reglas(campos: list[Campo], ea: "EstadoAvance", valores: dict[int, object],
+                     tipo: str, n_archivos: int = 1) -> list[Profesional]:
+    """Reglas fijas del colegio y datos derivados (rol: educadora diferencial)."""
+    import datetime as _dt
+
+    for c in campos:
+        if c.tipo != "texto":
+            continue
+        if c.clave == "establecimiento":
+            valores[c.idx] = ESTABLECIMIENTO
+        elif c.clave == "profesion" and not valores.get(c.idx):
+            valores[c.idx] = PROFESION_RESPONSABLE
+        elif c.clave == "fecha_registro" and not valores.get(c.idx):
+            valores[c.idx] = _dt.date.today().strftime("%d/%m/%Y")
+        elif re.match(r"^n. documentos", norm(c.etiqueta)) and not valores.get(c.idx):
+            valores[c.idx] = str(n_archivos)
+
+    # profesionales que participaron
+    profesionales = extraer_profesionales(ea.texto)
+    resp = next((valores.get(c.idx) for c in campos if c.clave == "nombre_profesional" and valores.get(c.idx)), None)
+    if resp and norm(resp) not in {norm(p.nombre) for p in profesionales}:
+        contacto = " / ".join(str(valores.get(c.idx)) for c in campos
+                              if c.clave in ("fono", "email") and valores.get(c.idx))
+        profesionales.insert(0, Profesional(resp, PROFESION_RESPONSABLE, contacto))
+    filas: dict[str, list[Campo]] = {}
+    for c in campos:
+        if c.fila_prof:
+            filas.setdefault(c.fila_prof.split("-")[0], []).append(c)
+    for _, cs in filas.items():  # cada tabla de profesionales
+        orden: list[str] = []
+        for c in cs:
+            if c.fila_prof not in orden:
+                orden.append(c.fila_prof)
+        for p, fila in zip(profesionales, orden):
+            for c in cs:
+                if c.fila_prof != fila:
+                    continue
+                v = {0: p.nombre, 1: p.profesion, 2: p.contacto, 3: p.registro}.get(c.col_prof, "")
+                if v:
+                    valores[c.idx] = v
+
+    # casillas evidentes
+    profs = {p.profesion for p in profesionales}
+    texto_n = norm(ea.texto)
+    vistas: set[str] = set()
+    for c in campos:
+        if c.tipo != "casilla":
+            continue
+        et = norm(c.etiqueta)
+        if et in vistas:  # solo la primera casilla con ese nombre (p. ej. sección de documentos)
+            continue
+        vistas.add(et)
+        if re.search(CASILLAS_DIAG.get(tipo, r"^$"), et):
+            if tipo == "TDA" and "hiperkinesia" in et:
+                hiper = bool(re.search(r"hiperkines|hiperactiv|tdah|tda-h|tda h", texto_n))
+                valores[c.idx] = hiper == ("con hiperkinesia" in et)
+            else:
+                valores[c.idx] = True
+        elif et == "pie":
+            valores[c.idx] = True
+        elif tipo == "DI" and et in ("leve", "moderado", "grave", "profundo") and re.search(
+                r"discapacidad intelectual[^.\n]{0,40}\b" + et[:5], texto_n):
+            valores[c.idx] = True
+        elif et.startswith("reevaluacion de proceso"):
+            valores[c.idx] = True
+        elif et in ("psicologica", ". psicologica") and "Psicólogo/a" in profs:
+            valores[c.idx] = True
+        elif et == "fonoaudiologica" and "Fonoaudiólogo/a" in profs:
+            valores[c.idx] = True
+        elif et == "pedagogica" and "Educadora Diferencial" in profs:
+            valores[c.idx] = True
+        elif et == "entrevista a la familia" and re.search(r"entrevista (a la |con la )?(familia|apoderad|madre|padre)", texto_n):
+            valores[c.idx] = True
+        elif et == "anamnesis" and "anamnesis" in texto_n:
+            valores[c.idx] = True
+        elif et == "pauta de observacion" and "pauta de observacion" in texto_n:
+            valores[c.idx] = True
+    return profesionales
+
+
+def unir_estados(estados: list["EstadoAvance"]) -> "EstadoAvance":
+    """Combina varios documentos subidos en uno solo."""
+    if len(estados) == 1:
+        return estados[0]
+    return EstadoAvance("\n".join(e.texto for e in estados), [a for e in estados for a in e.apartados])
