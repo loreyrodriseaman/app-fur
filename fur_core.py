@@ -1280,3 +1280,215 @@ def unir_estados(estados: list["EstadoAvance"]) -> "EstadoAvance":
     if len(estados) == 1:
         return estados[0]
     return EstadoAvance("\n".join(e.texto for e in estados), [a for e in estados for a in e.apartados])
+
+
+# --------------------------------------------------------------------------- III. Evaluación de los apoyos
+NOMBRE_DIAG = {
+    "DEA": "Dificultad Específica del Aprendizaje",
+    "DI": "Discapacidad Intelectual",
+    "FIL": "Funcionamiento Intelectual Limítrofe",
+    "TDA": "Trastorno por Déficit Atencional",
+    "TEA": "Trastorno del Espectro Autista",
+    "TL": "Trastorno Específico del Lenguaje",
+}
+
+APOYO_CURRICULAR = "Lenguaje y Matemática"
+EFECTIVIDAD_CURRICULAR = "Media"
+
+ESTRATEGIAS_DIAG = {
+    "DEA": (
+        "Se trabajó en codocencia entre la educadora diferencial y los profesores de Lenguaje y Matemática, "
+        "planificando clases con el Diseño Universal para el Aprendizaje (DUA). En aula común se utilizaron "
+        "instrucciones breves y segmentadas, apoyo visual, organizadores gráficos, lectura compartida y "
+        "modelamiento de la escritura. En aula de recursos se reforzaron la conciencia fonológica, la fluidez "
+        "y comprensión lectora, la producción de textos y el razonamiento matemático con material concreto. "
+        "Se aplicaron evaluaciones diversificadas (más tiempo, lectura de enunciados y apoyo de la docente) "
+        "y se entregaron orientaciones a la familia para reforzar la lectura diaria en el hogar."
+    ),
+    "DI": (
+        "Se trabajó en codocencia entre la educadora diferencial y el equipo de aula con un Plan de Apoyo "
+        "Individual (PAI) y adecuaciones curriculares en objetivos priorizados de Lenguaje y Matemática. Se "
+        "utilizaron material concreto y visual, aprendizaje paso a paso con modelamiento, rutinas "
+        "anticipadas, refuerzo positivo y actividades funcionales ligadas a la vida diaria. En aula de "
+        "recursos se fortalecieron la lectoescritura funcional, el cálculo y las habilidades de autonomía. "
+        "Se diversificaron las evaluaciones y se coordinó con la familia el trabajo de hábitos y autonomía "
+        "en el hogar."
+    ),
+    "FIL": (
+        "Se trabajó en codocencia entre la educadora diferencial y los docentes de aula, aplicando estrategias "
+        "del Diseño Universal para el Aprendizaje (DUA). Se usaron instrucciones simples y graduadas, apoyo "
+        "visual, material concreto, ejemplos resueltos y repaso frecuente de los contenidos clave. En aula de "
+        "recursos se reforzaron la comprensión lectora, la producción escrita y la resolución de problemas "
+        "matemáticos, junto con estrategias de memoria y organización. Se aplicaron evaluaciones "
+        "diversificadas y se mantuvo comunicación con la familia para apoyar los hábitos de estudio."
+    ),
+    "TDA": (
+        "Se trabajó en codocencia entre la educadora diferencial y el equipo de aula, ubicando al estudiante "
+        "cerca de la docente y lejos de distractores. Se usaron instrucciones cortas y una a la vez, "
+        "segmentación de las tareas en pasos, agendas y rutinas visuales, pausas activas, tiempos acotados y "
+        "refuerzo positivo inmediato. En aula de recursos se trabajaron la atención sostenida, las funciones "
+        "ejecutivas (planificación y organización) y la autorregulación, junto con los contenidos de Lenguaje "
+        "y Matemática. Se diversificaron las evaluaciones (más tiempo y supervisión) y se acordaron con la "
+        "familia rutinas de estudio en el hogar."
+    ),
+    "TEA": (
+        "Se trabajó en codocencia entre la educadora diferencial, los docentes y los profesionales de apoyo, "
+        "anticipando cambios de rutina mediante agendas y apoyos visuales. Se utilizaron instrucciones claras "
+        "y concretas, historias sociales, organización estructurada del espacio y del tiempo, y los intereses "
+        "del estudiante como motivación. En aula de recursos se reforzaron la comunicación, las habilidades "
+        "sociales, la regulación emocional y los contenidos de Lenguaje y Matemática. Se ofrecieron espacios "
+        "de calma ante la sobrecarga sensorial, se diversificaron las evaluaciones y se coordinaron "
+        "estrategias comunes con la familia."
+    ),
+    "TL": (
+        "Se trabajó en codocencia entre la educadora diferencial, la fonoaudióloga y los docentes de aula. Se "
+        "usaron apoyos visuales, instrucciones breves con modelamiento del lenguaje, ampliación de vocabulario "
+        "por temas, lectura compartida y preguntas guiadas para favorecer la comprensión. En aula de recursos "
+        "se reforzaron la conciencia fonológica, la expresión oral, la comprensión de textos y la producción "
+        "escrita, junto con los aprendizajes de Matemática. Se diversificaron las evaluaciones (lectura de "
+        "enunciados y respuestas orales) y se entregaron orientaciones a la familia para estimular el "
+        "lenguaje en el hogar."
+    ),
+}
+
+NUEVOS_APOYOS_DIAG = {
+    "DEA": "incorporar un plan de lectura diaria con monitoreo de la velocidad y la comprensión lectora, "
+           "talleres de producción de textos con pautas de escritura y el uso de material concreto y "
+           "estrategias de resolución de problemas en Matemática",
+    "DI": "fortalecer las adecuaciones curriculares de su PAI en Lenguaje y Matemática, incorporar más "
+          "actividades funcionales de la vida diaria y ampliar el trabajo de autonomía y habilidades sociales",
+    "FIL": "incorporar estrategias de estudio y memoria, guías con ejemplos resueltos, mayor uso de "
+           "material concreto en Matemática y apoyo sistemático en comprensión lectora",
+    "TDA": "incorporar el uso de agenda y listas de verificación, tiempos de trabajo más cortos con pausas "
+           "activas y un trabajo sistemático de funciones ejecutivas y autorregulación",
+    "TEA": "incorporar más apoyos visuales y anticipación de rutinas, un trabajo específico de habilidades "
+           "sociales y comunicativas, y estrategias de regulación emocional en el aula",
+    "TL": "mantener el trabajo coordinado con fonoaudiología e incorporar apoyos visuales para el vocabulario, "
+          "la comprensión de instrucciones y la producción oral y escrita",
+}
+
+DIFICULTADES_DEFECTO = {
+    "DEA": "la lectura, la escritura y el razonamiento matemático",
+    "DI": "los aprendizajes de Lenguaje y Matemática y la autonomía",
+    "FIL": "la comprensión lectora, la producción escrita y la resolución de problemas",
+    "TDA": "la atención sostenida, la organización de sus tareas y la autorregulación",
+    "TEA": "la comunicación, la interacción social y la flexibilidad ante los cambios",
+    "TL": "el lenguaje oral, la comprensión lectora y la producción escrita",
+}
+
+AREAS = [
+    (r"comprension lector|comprende|comprension de (textos|lectura)", "comprensión lectora"),
+    (r"velocidad lector|fluidez|\blee\b|\blectura\b", "lectura"),
+    (r"produccion de textos|textos escritos|redacci|escritura|escrib", "producción escrita"),
+    (r"ortograf", "ortografía"),
+    (r"resolucion de problemas|problemas matematic", "resolución de problemas matemáticos"),
+    (r"calculo|adicion|sustraccion|multiplicac|matematic", "cálculo y razonamiento matemático"),
+    (r"conciencia fonolog|segmentacion silabic", "conciencia fonológica"),
+    (r"lenguaje oral|expresion oral|vocabulario|lenguaje expresiv|lenguaje comprensiv", "lenguaje oral"),
+    (r"atencion|concentraci", "atención y concentración"),
+    (r"funciones ejecutivas|planificaci|organizaci", "funciones ejecutivas"),
+    (r"autorregulaci|conducta|impulsiv|frustraci", "autorregulación"),
+    (r"participaci|levanta la mano|trabaja en grupo", "participación en clases"),
+    (r"social|interaccion|companer", "relación con sus compañeros"),
+    (r"autonom", "autonomía"),
+    (r"autoestima|motivad|segur", "motivación y seguridad personal"),
+]
+
+
+def _areas(texto: str) -> list[str]:
+    n = norm(texto)
+    r: list[str] = []
+    for pat, nombre in AREAS:
+        if re.search(pat, n) and nombre not in r:
+            r.append(nombre)
+    return [a for a in r if _REDUNDANTES.get(a) not in r]
+
+
+_REDUNDANTES = {"lectura": "comprensión lectora",
+                "cálculo y razonamiento matemático": "resolución de problemas matemáticos"}
+
+
+def _lista(items: list[str]) -> str:
+    items = items[:4]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " y " + items[-1]
+
+
+_PLANTILLA_TXT = re.compile(r"^(describa|senale|refierase|indique|registre|considerando)")
+
+
+def parrafo_nuevos_apoyos(ea: "EstadoAvance", tipo: str, nombre: str = "") -> str:
+    """Interpreta el estado de avance y redacta un párrafo como educadora diferencial."""
+    prog, dif = "", ""
+    for ap in ea.apartados:
+        cont = ap.contenido.strip()
+        if len(cont) < 25 or _PLANTILLA_TXT.match(norm(cont)):
+            continue
+        t = norm(ap.titulo)
+        if re.search(r"no logr|dificultad|necesidad|debilidad|enfasis|sugerencia|desafio|por lograr", t):
+            dif += " " + cont
+        elif re.search(r"avance|progres|logr|fortaleza|evaluacion", t):
+            prog += " " + cont
+    # frases con "persisten/aún presenta/dificultad" dentro de los avances también son necesidades
+    for frase in re.split(r"(?<=[.;])\s+", prog):
+        if re.search(r"persist|aun presenta|dificultad|requiere|no logr", norm(frase)):
+            dif += " " + frase
+    a_dif = _areas(dif)
+    a_prog = [a for a in _areas(prog) if a not in a_dif] or _areas(prog)
+    quien = nombre.split()[0] if nombre else "el/la estudiante"
+    diag = NOMBRE_DIAG.get(tipo, "")
+    partes = ["Desde la educación diferencial, y a partir del análisis del estado de avance y de los "
+              "informes del equipo, "]
+    if a_prog:
+        partes.append(f"se observa que {quien} ha logrado avances en {_lista(a_prog)}, lo que muestra una "
+                      "respuesta positiva a los apoyos entregados durante el período. ")
+    else:
+        partes.append(f"se observa que {quien} ha respondido de manera favorable a los apoyos entregados "
+                      "durante el período. ")
+    partes.append(f"Sin embargo, aún presenta necesidades de apoyo en {_lista(a_dif) if a_dif else DIFICULTADES_DEFECTO.get(tipo, 'algunas áreas del currículo')}"
+                  + (f", asociadas a su {diag}. " if diag else ". "))
+    partes.append(f"Por ello, se considera que sí requiere nuevos apoyos para favorecer su aprendizaje y "
+                  f"participación: {NUEVOS_APOYOS_DIAG.get(tipo, 'reforzar los apoyos en Lenguaje y Matemática')}. ")
+    partes.append("Estos apoyos complementarán los ya implementados en aula común y aula de recursos, y su "
+                  "efectividad se revisará en conjunto con el equipo de aula y la familia durante el próximo período.")
+    return "".join(partes)
+
+
+def completar_evaluacion_apoyos(campos: list[Campo], ea: "EstadoAvance", valores: dict[int, object], tipo: str):
+    """Punto III: ámbitos, fila CURRICULAR, estrategias y nuevos apoyos."""
+    # fila CURRICULAR (apoyo, efectividad, continuidad SI)
+    fila_cur = None
+    for c in campos:
+        et = norm(c.etiqueta)
+        if not re.match(r"^curricular(es)?( · |$)", et):
+            continue
+        fila_cur = c.idx if fila_cur is None else fila_cur
+        if c.tipo == "texto" and " · " not in et:
+            valores[c.idx] = APOYO_CURRICULAR
+        elif c.tipo == "texto" and et.endswith("· efectividad"):
+            valores[c.idx] = EFECTIVIDAD_CURRICULAR
+        elif c.tipo == "casilla" and et.endswith("· si"):
+            valores[c.idx] = True
+        elif c.tipo == "casilla" and et.endswith("· no"):
+            valores[c.idx] = False
+    # ámbitos generales: "curricular general" y "otro(s)" justo antes de la tabla
+    if fila_cur is not None:
+        previos = [c for c in campos if fila_cur - 30 <= c.idx < fila_cur and c.tipo == "casilla"]
+        cg = next((c for c in previos if norm(c.etiqueta) == "curricular general"), None)
+        if cg is not None:
+            valores[cg.idx] = True
+            otro = next((c for c in previos if c.idx > cg.idx and norm(c.etiqueta).startswith("otro")), None)
+            if otro is not None:
+                valores[otro.idx] = True
+    nombre = next((str(valores[c.idx]) for c in campos if c.clave == "nombre_estudiante" and valores.get(c.idx)), "")
+    for c in campos:
+        if c.tipo != "texto":
+            continue
+        et = norm(c.etiqueta)
+        if re.match(r"^describa (brevemente )?las estrategias de trabajo", et):
+            previo = str(valores.get(c.idx) or "").strip()
+            texto = ESTRATEGIAS_DIAG.get(tipo, "")
+            if previo and not _PLANTILLA_TXT.match(norm(previo)) and norm(previo)[:60] not in norm(texto):
+                texto += "\n\nEstrategias registradas en el estado de avance: " + previo
+            valores[c.idx] = texto
+        elif re.search(r"requiere (nuevos|otros) apoyos|describa los nuevos apoyos", et):
+            valores[c.idx] = parrafo_nuevos_apoyos(ea, tipo, nombre)
