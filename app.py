@@ -27,7 +27,15 @@ if __name__ == "__main__":
         sys.exit(subprocess.call([sys.executable, "-m", "streamlit", "run", __file__,
                                   "--server.address", "localhost"]))
 
-import fur_core as fc
+import importlib  # noqa: E402
+
+import fur_core as fc  # noqa: E402
+
+# Streamlit vuelve a ejecutar app.py pero deja en memoria la versión anterior de fur_core.
+# Si el archivo cambió (por ejemplo, tras una actualización en GitHub), se recarga.
+if getattr(fc, "_VERSION_CARGADA", None) != os.path.getmtime(fc.__file__):
+    fc = importlib.reload(fc)
+    fc._VERSION_CARGADA = os.path.getmtime(fc.__file__)
 
 st.set_page_config(page_title="Completar FUR", page_icon="📝", layout="wide")
 
