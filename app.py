@@ -66,11 +66,11 @@ ruta = fc.CARPETA_PLANTILLAS / fc.PLANTILLAS[tipo][1]
 
 
 @st.cache_data(show_spinner=False)
-def campos_de(ruta_str):
+def campos_de(ruta_str, version):  # "version" renueva la memoria cuando cambia fur_core.py
     return fc.leer_campos(ruta_str)
 
 
-campos = campos_de(str(ruta))
+campos = campos_de(str(ruta), os.path.getmtime(fc.__file__))
 
 if st.button("3. Generar apartados del FUR", type="primary", disabled=not archivos):
     leidos = []
