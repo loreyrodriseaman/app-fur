@@ -1,0 +1,1090 @@
+"""
+Lógica del rellenado de FUR (Formulario Único de Reevaluación).
+
+- leer_campos(plantilla): lista los campos de formulario (texto y casillas) de la
+  plantilla .docx, con una etiqueta legible deducida de la tabla donde están.
+- extraer_estado_avance(archivo): saca el texto del estado de avance (.docx, .pdf, .txt)
+  y lo divide en apartados (título + contenido).
+- proponer_valores(campos, documento): propone un valor para cada campo a partir del
+  estado de avance (datos de identificación por patrones y apartados por temas).
+- rellenar(plantilla, valores): devuelve el .docx completado (bytes).
+
+Todo funciona en el computador: no se envía nada a internet.
+"""
+from __future__ import annotations
+
+import copy
+import io
+import re
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import docx
+from docx.oxml.ns import qn
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+PLANTILLAS = {
+    "DEA": ("Dificultades Específicas del Aprendizaje (DEA)", "DEA.docx"),
+    "DI": ("Discapacidad Intelectual", "DI.docx"),
+    "FIL": ("Funcionamiento Intelectual Limítrofe (FIL)", "FIL.docx"),
+    "TDA": ("Trastorno por Déficit Atencional (TDA)", "TDA.docx"),
+    "TEA": ("Trastorno del Espectro Autista (TEA)", "TEA.docx"),
+    "TL": ("Trastorno del Lenguaje (TL / TEL)", "TL.docx"),
+}
+CARPETA_PLANTILLAS = Path(__file__).parent / "plantillas"
+
+
+# --------------------------------------------------------------------------- utilidades
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFD", s or "")
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def limpiar(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("\u2002", " ").replace("\xa0", " ")).strip(" /:-")
+
+
+def texto_de(el) -> str:
+    """Texto visible de un elemento, sin los resultados de campos de formulario."""
+    partes = []
+    for p in el.iter(W + "p"):
+        en_resultado = False
+        for node in p.iter():
+            if node.tag == W + "fldChar":
+                t = node.get(W + "fldCharType")
+                if t == "separate":
+                    en_resultado = True
+                elif t == "end":
+                    en_resultado = False
+            elif node.tag == W + "t" and not en_resultado:
+                partes.append(node.text or "")
+        partes.append(" ")
+    return limpiar("".join(partes))
+
+
+def ancestro(el, tag):
+    while el is not None and el.tag != tag:
+        el = el.getparent()
+    return el
+
+
+# --------------------------------------------------------------------------- campos
+@dataclass
+class Campo:
+    idx: int
+    tipo: str  # "texto" | "casilla"
+    etiqueta: str
+    seccion: str
+    contexto: str = ""  # texto extra para clasificar (fila de arriba, etc.)
+    largo: bool = False  # respuesta extensa
+    clave: str | None = None  # dato de identificación reconocido (nombre, run...)
+
+
+def _grilla(tbl):
+    """Para cada fila: lista de (tc, col_inicio, ancho)."""
+    filas = []
+    for tr in tbl.findall(W + "tr"):
+        col, celdas = 0, []
+        gb = tr.find(W + "trPr/" + W + "gridBefore")
+        if gb is not None:
+            col += int(gb.get(W + "val", "0"))
+        for tc in tr.findall(W + "tc"):
+            span = tc.find(W + "tcPr/" + W + "gridSpan")
+            n = int(span.get(W + "val")) if span is not None else 1
+            celdas.append((tc, col, n))
+            col += n
+        filas.append((tr, celdas))
+    return filas
+
+
+def _tiene_campos(el) -> bool:
+    return el.find(".//" + W + "ffData") is not None
+
+
+def _celda_en(fila_celdas, col):
+    for tc, c0, n in fila_celdas:
+        if c0 <= col < c0 + n:
+            return tc
+    return None
+
+
+def _cabecera_tabla(tbl) -> str:
+    tr = tbl.find(W + "tr")
+    if tr is None:
+        return ""
+    t = texto_de(tr)
+    return t if 0 < len(t) <= 140 else ""
+
+
+def _comienzos(doc_el):
+    return [fc for fc in doc_el.iter(W + "fldChar")
+            if fc.get(W + "fldCharType") == "begin" and fc.find(W + "ffData") is not None]
+
+
+def leer_campos(ruta_plantilla) -> list[Campo]:
+    d = docx.Document(str(ruta_plantilla))
+    body = d.element.body
+    campos: list[Campo] = []
+    seccion_actual = ""
+    tbl_previa = None
+
+    for i, fc in enumerate(_comienzos(body)):
+        ff = fc.find(W + "ffData")
+        tipo = "casilla" if ff.find(W + "checkBox") is not None else "texto"
+        tc = ancestro(fc, W + "tc")
+        tbl = ancestro(fc, W + "tbl")
+        etiqueta, contexto = "", ""
+
+        if tbl is not None and tbl is not tbl_previa:
+            cab = _cabecera_tabla(tbl)
+            if cab:
+                seccion_actual = cab
+            tbl_previa = tbl
+
+        if tipo == "casilla":
+            etiqueta = _etiqueta_casilla(fc, tc, tbl)
+        elif tc is not None:
+            etiqueta, contexto = _etiqueta_texto(tc, tbl)
+            previos = [x for x in _comienzos(tc) if x.find(W + "ffData/" + W + "checkBox") is None]
+            n = next((k for k, x in enumerate(previos) if x is fc), 0) + 1
+            if n > 1:
+                etiqueta = f"{etiqueta} ({n})"
+        else:
+            p = ancestro(fc, W + "p")
+            etiqueta = texto_de(p) if p is not None else ""
+
+        etiqueta = etiqueta or seccion_actual or f"Campo {i + 1}"
+        c = Campo(i, tipo, etiqueta[:220], seccion_actual[:140], contexto[:300])
+        c.largo = tipo == "texto" and _es_largo(c)
+        campos.append(c)
+
+    _asignar_claves(campos)
+    return campos
+
+
+def _etiqueta_casilla(fc, tc, tbl):
+    p = ancestro(fc, W + "p")
+    run = ancestro(fc, W + "r")
+    # texto inmediatamente después de la casilla, en el mismo párrafo
+    despues, pasado_fin, empezado = [], False, False
+    for node in p.iter():
+        if node is fc:
+            empezado = True
+            continue
+        if not empezado:
+            continue
+        if node.tag == W + "fldChar":
+            t = node.get(W + "fldCharType")
+            if t == "end" and not pasado_fin:
+                pasado_fin = True
+                continue
+            if t == "begin" and pasado_fin:
+                break
+        elif node.tag == W + "t" and pasado_fin:
+            despues.append(node.text or "")
+    et = limpiar("".join(despues))
+    if et:
+        return et
+    if tc is not None:
+        t = texto_de(tc)
+        if t:
+            return t
+        # columna SI/NO: cabecera de arriba + primera celda de la fila
+        filas = _grilla(tbl)
+        for r, (tr, celdas) in enumerate(filas):
+            for c, c0, n in celdas:
+                if c is tc:
+                    k = [x[0] for x in celdas].index(tc)
+                    if k > 0 and texto_de(celdas[k - 1][0]) and not _tiene_campos(celdas[k - 1][0]):
+                        return texto_de(celdas[k - 1][0])
+                    cab = ""
+                    for rr in range(r - 1, -1, -1):
+                        cc = _celda_en(filas[rr][1], c0)
+                        if cc is not None and texto_de(cc):
+                            cab = texto_de(cc)
+                            break
+                    primera = texto_de(celdas[0][0]) if celdas[0][0] is not tc else ""
+                    return limpiar(f"{primera} · {cab}" if primera else cab)
+    return ""
+
+
+def _etiqueta_texto(tc, tbl):
+    propia = texto_de(tc)
+    filas = _grilla(tbl)
+    pos = None
+    for r, (tr, celdas) in enumerate(filas):
+        for c, c0, n in celdas:
+            if c is tc:
+                pos = (r, c0, celdas)
+    if pos is None:
+        return propia, ""
+    r, c0, celdas = pos
+
+    arriba, arriba_largo = "", ""
+    for rr in range(r - 1, -1, -1):
+        cc = _celda_en(filas[rr][1], c0)
+        t = texto_de(cc) if cc is not None else ""
+        if t and not arriba:
+            arriba = t
+            continue
+        if t and len(t) > 40:
+            arriba_largo = t
+            break
+
+    if len(propia) >= 2:
+        return propia, (arriba if len(arriba) > 40 else arriba_largo)
+
+    # a) etiqueta en la fila de abajo (formato "dato / etiqueta" de identificación)
+    if r + 1 < len(filas):
+        tr_ab, celdas_ab = filas[r + 1]
+        cc = _celda_en(celdas_ab, c0)
+        if cc is not None and not _tiene_campos(cc):
+            t = texto_de(cc)
+            if 0 < len(t) <= 60:
+                return t, ""
+
+    # b) tabla tipo grilla: primera celda de la fila + cabecera de columna
+    primera = celdas[0][0]
+    if primera is not tc:
+        t1 = texto_de(primera)
+        if t1:
+            cab = ""
+            for rr in range(r - 1, -1, -1):
+                cc = _celda_en(filas[rr][1], c0)
+                t = texto_de(cc) if cc is not None else ""
+                if t and len(t) <= 40:
+                    cab = t
+                    break
+            return limpiar(f"{t1} · {cab}" if cab else t1), ""
+
+    # c) pregunta en la fila de arriba
+    return arriba, arriba_largo
+
+
+def _es_largo(c: Campo) -> bool:
+    if re.match(r"^(profesion|fono|registro profesional|n. documentos)", norm(c.etiqueta)):
+        return False
+    n = norm(c.etiqueta + " " + c.contexto)
+    return any(k in n for k in ("describa", "senale", "resuma", "observaciones", "comentarios",
+                                "registre", "fundament", "indique", "en la lectura", "en la escritura",
+                                "matematic", "otros", "progres", "aspectos"))
+
+
+# Datos de identificación: (clave, patrón en la etiqueta, patrón en la sección o '' )
+CLAVES_ID = [
+    ("run_estudiante", r"^run estudiante", ""),
+    ("nombre_estudiante", r"^nombres? y apellidos del/? ?la estudiante", ""),
+    ("nombre_estudiante", r"^nombres? y apellidos", r"estudiante|identific|indentific|datos|sintesis general"),
+    ("anio", r"^ano actual|^ano escolar", ""),
+    ("fecha_nacimiento", r"fecha nac", ""),
+    ("edad", r"^edad", ""),
+    ("run_estudiante", r"^run$", r"estudiante|identific|indentific|datos|sintesis general|egreso"),
+    ("curso", r"^curso", ""),
+    ("establecimiento", r"establecimiento", ""),
+    ("rbd", r"^rbd", ""),
+    ("director", r"director", ""),
+    ("nombre_profesional", r"^nombres? y apellidos", r"profesional"),
+    ("run_profesional", r"^ru[nt]$", r"profesional"),
+    ("profesion", r"^profesion/ ?especialidad$", r"profesional"),
+    ("cargo", r"^cargo$", ""),
+    ("fono", r"^fono contacto", ""),
+    ("email", r"^e-?mail contacto", ""),
+    ("fecha_registro", r"^fecha( de registro.*)?$", r"profesional"),
+    ("fecha_diagnostico", r"fecha emision", ""),
+]
+
+
+def _asignar_claves(campos):
+    for c in campos:
+        if c.tipo != "texto":
+            continue
+        et, sec = norm(c.etiqueta), norm(c.seccion)
+        if len(et) > 60:
+            continue
+        for clave, pe, ps in CLAVES_ID:
+            if re.search(pe, et) and (not ps or re.search(ps, sec)):
+                c.clave = clave
+                c.largo = False
+                break
+
+
+# --------------------------------------------------------------------------- estado de avance
+@dataclass
+class Apartado:
+    titulo: str
+    contenido: str
+
+
+@dataclass
+class EstadoAvance:
+    texto: str
+    apartados: list[Apartado] = field(default_factory=list)
+
+
+def _texto_docx(datos: bytes) -> list[tuple[str, bool]]:
+    """Devuelve líneas (texto, es_titulo) en orden del documento, incluyendo tablas."""
+    d = docx.Document(io.BytesIO(datos))
+    lineas = []
+    for el in d.element.body.iterchildren():
+        if el.tag == W + "p":
+            p = docx.text.paragraph.Paragraph(el, d)
+            t = limpiar(p.text)
+            if not t:
+                continue
+            estilo = (p.style.name or "").lower() if p.style is not None else ""
+            runs = [r for r in p.runs if r.text.strip()]
+            negrita = bool(runs) and all(r.bold for r in runs)
+            titulo = ("heading" in estilo or "título" in estilo or "titulo" in estilo
+                      or (negrita and len(t) <= 100))
+            lineas.append((t, titulo))
+        elif el.tag == W + "tbl":
+            tabla = docx.table.Table(el, d)
+            for fila in tabla.rows:
+                celdas, prev = [], None
+                for c in fila.cells:
+                    if c._tc is prev:
+                        continue
+                    prev = c._tc
+                    t = limpiar(c.text)
+                    if t:
+                        celdas.append(t)
+                if not celdas:
+                    continue
+                if len(celdas) == 1:
+                    lineas.append((celdas[0], len(celdas[0]) <= 60 and celdas[0].isupper()))
+                elif len(celdas) == 2 and len(celdas[0]) <= 80:
+                    k = celdas[0].rstrip(":")
+                    if len(celdas[1]) > 120:  # pregunta/tema + respuesta larga
+                        lineas.append((k, True))
+                        lineas.append((celdas[1], False))
+                    else:
+                        lineas.append((f"{k}: {celdas[1]}", False))
+                else:
+                    lineas.append((" | ".join(celdas), False))
+    return lineas
+
+
+ETIQUETAS_ID = (r"nombre(?:s)?(?: y apellidos)?(?: completo)?(?: del? (?:la |el )?(?:estudiante|alumn[oa](?:\(a\))?))?"
+                r"|estudiante|alumn[oa](?:\(a\))?|run|rut|fecha de nacimiento|edad|curso(?: actual)?|nivel"
+                r"|establecimiento(?: educacional)?|escuela|colegio|liceo|rbd|director(?:\(a\)|a)?"
+                r"|profesional(?: responsable)?|educador(?:a)? diferencial|profesi[oó]n|especialidad|cargo"
+                r"|tel[eé]fono|fono|correo(?: electr[oó]nico)?|e-?mail|fecha(?: de (?:emisi[oó]n|elaboraci[oó]n))?"
+                r"|diagn[oó]stico|a[nñ]o(?: escolar)?")
+
+
+def _normalizar_etiquetas(lineas: list[tuple[str, bool | None]]) -> list[tuple[str, bool | None]]:
+    """Texto sin formato (PDF, TXT, RTF, DOC): convierte 'Etiqueta' + 'valor' en 'Etiqueta: valor'."""
+    out, i = [], 0
+    while i < len(lineas):
+        t, es = lineas[i]
+        if es is None and ":" not in t:
+            if re.fullmatch(ETIQUETAS_ID, t, re.I) and i + 1 < len(lineas) and len(lineas[i + 1][0]) <= 120:
+                out.append((f"{t}: {lineas[i + 1][0]}", False))
+                i += 2
+                continue
+            m = re.match(rf"^({ETIQUETAS_ID})\s+(\S.*)$", t, re.I)
+            if m and len(t) <= 70 and len(m.group(2).split()) <= 8:
+                out.append((f"{m.group(1)}: {m.group(2)}", False))
+                i += 1
+                continue
+        out.append((t, es))
+        i += 1
+    return out
+
+
+def _texto_plano(texto: str) -> list[tuple[str, bool]]:
+    return [(limpiar(l), None) for l in texto.splitlines() if limpiar(l)]
+
+
+def _a_docx_con_libreoffice(datos: bytes, ext: str) -> bytes | None:
+    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    for cand in (r"C:\Program Files\LibreOffice\program\soffice.exe",
+                 "/Applications/LibreOffice.app/Contents/MacOS/soffice"):
+        if not exe and Path(cand).exists():
+            exe = cand
+    if not exe:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / f"entrada{ext}"
+        src.write_bytes(datos)
+        subprocess.run([exe, "--headless", "--convert-to", "docx", "--outdir", tmp, str(src)],
+                       capture_output=True, timeout=120)
+        out = Path(tmp) / "entrada.docx"
+        return out.read_bytes() if out.exists() else None
+
+
+# ----- otros formatos: .doc, .odt, .rtf, .txt -------------------------------------------------
+def _a_docx_con_word(datos: bytes, ext: str) -> bytes | None:
+    """En Windows con Microsoft Word instalado: convierte a .docx usando Word (vía PowerShell)."""
+    import sys
+    if sys.platform != "win32":
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / f"entrada{ext}"
+        out = Path(tmp) / "salida.docx"
+        src.write_bytes(datos)
+        ps = (
+            "$ErrorActionPreference='Stop';"
+            "$w=New-Object -ComObject Word.Application;$w.Visible=$false;$w.DisplayAlerts=0;"
+            f"try{{$d=$w.Documents.Open('{src}',$false,$true,$false);"
+            f"$d.SaveAs2('{out}',16);$d.Close($false)}}finally{{$w.Quit()}}"
+        )
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                           capture_output=True, timeout=180,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:  # noqa: BLE001
+            return None
+        return out.read_bytes() if out.exists() else None
+
+
+def _filas_a_lineas(filas: list[list[str]]) -> list[tuple[str, bool | None]]:
+    lineas = []
+    for celdas in filas:
+        celdas = [limpiar(c) for c in celdas if limpiar(c)]
+        if not celdas:
+            continue
+        if len(celdas) == 2 and len(celdas[0]) <= 80:
+            k = celdas[0].rstrip(":")
+            if len(celdas[1]) > 120:
+                lineas += [(k, True), (celdas[1], False)]
+            else:
+                lineas.append((f"{k}: {celdas[1]}", False))
+        elif len(celdas) == 1:
+            lineas.append((celdas[0], None))
+        else:
+            lineas.append((" | ".join(celdas), False))
+    return lineas
+
+
+def _texto_doc_binario(datos: bytes) -> list[tuple[str, bool | None]]:
+    """Lee el texto de un .doc (Word 97-2003) directamente, sin Word ni LibreOffice."""
+    import struct
+    import olefile
+
+    ole = olefile.OleFileIO(io.BytesIO(datos))
+    wd = ole.openstream("WordDocument").read()
+    flags = struct.unpack_from("<H", wd, 0x0A)[0]
+    tabla = "1Table" if (flags >> 9) & 1 else "0Table"
+    tb = ole.openstream(tabla).read()
+    pos = 32
+    csw = struct.unpack_from("<H", wd, pos)[0]; pos += 2 + csw * 2
+    cslw = struct.unpack_from("<H", wd, pos)[0]; pos += 2 + cslw * 4
+    pos += 2  # cbRgFcLcb
+    fc_clx, lcb_clx = struct.unpack_from("<II", wd, pos + 33 * 8)
+    clx = tb[fc_clx:fc_clx + lcb_clx]
+    i = 0
+    while i < len(clx) and clx[i] == 0x01:  # Prc
+        i += 3 + struct.unpack_from("<H", clx, i + 1)[0]
+    if i >= len(clx) or clx[i] != 0x02:
+        raise ValueError("estructura .doc no reconocida")
+    lcb = struct.unpack_from("<I", clx, i + 1)[0]
+    plc = clx[i + 5:i + 5 + lcb]
+    n = (lcb - 4) // 12
+    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
+    partes = []
+    for k in range(n):
+        fc = struct.unpack_from("<I", plc, (n + 1) * 4 + k * 8 + 2)[0]
+        largo = cps[k + 1] - cps[k]
+        if fc & 0x40000000:
+            ini = (fc & 0x3FFFFFFF) // 2
+            partes.append(wd[ini:ini + largo].decode("cp1252", errors="replace"))
+        else:
+            partes.append(wd[fc:fc + largo * 2].decode("utf-16-le", errors="replace"))
+    texto = "".join(partes)
+    texto = re.sub(r"\x13[^\x13\x14\x15]*\x14", "", texto)  # códigos de campo
+    texto = re.sub(r"\x13[^\x13\x14\x15]*\x15", "", texto)
+    texto = texto.replace("\x15", "").replace("\x0b", "\r").replace("\x0c", "\r")
+    texto = re.sub(r"[\x00-\x06\x08\x0e-\x1f]", "", texto)
+    # \r = fin de párrafo; \x07 = fin de celda; \x07 justo después de otro \x07 = fin de fila
+    lineas: list[tuple[str, bool | None]] = []
+    fila: list[str] = []
+    actual: list[str] = []
+    en_tabla = False
+    previo = ""
+    for ch in texto:
+        if ch == "\x07":
+            if previo == "\x07" and not actual:
+                lineas += _filas_a_lineas([fila])
+                fila, en_tabla = [], False
+            else:
+                fila.append("".join(actual))
+                actual, en_tabla = [], True
+        elif ch == "\r":
+            if en_tabla or fila:
+                actual.append(" ")
+            else:
+                t = limpiar("".join(actual))
+                if t:
+                    lineas.append((t, None))
+                actual = []
+        else:
+            actual.append(ch)
+        previo = ch
+    if fila:
+        lineas += _filas_a_lineas([fila])
+    t = limpiar("".join(actual))
+    if t:
+        lineas.append((t, None))
+    return lineas
+
+
+def _texto_odt(datos: bytes) -> list[tuple[str, bool | None]]:
+    """Lee un .odt (LibreOffice/OpenOffice) directamente."""
+    import zipfile
+    from lxml import etree
+
+    T = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+    TB = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+    root = etree.fromstring(zipfile.ZipFile(io.BytesIO(datos)).read("content.xml"))
+
+    def txt(el):
+        partes = []
+        for node in el.iter():
+            if node.tag == T + "s":
+                partes.append(" " * int(node.get(T + "c", "1")))
+            elif node.tag in (T + "tab", T + "line-break"):
+                partes.append(" ")
+            if node.text and node.tag not in (T + "note-citation",):
+                partes.append(node.text)
+            if node is not el and node.tail:
+                partes.append(node.tail)
+        return limpiar("".join(partes))
+
+    lineas: list[tuple[str, bool | None]] = []
+
+    def recorrer(el):
+        for ch in el:
+            if ch.tag == T + "h":
+                t = txt(ch)
+                if t:
+                    lineas.append((t, True))
+            elif ch.tag == T + "p":
+                t = txt(ch)
+                if t:
+                    lineas.append((t, None))
+            elif ch.tag == TB + "table":
+                filas = [[txt(c) for c in tr.iter(TB + "table-cell")] for tr in ch.iter(TB + "table-row")]
+                lineas.extend(_filas_a_lineas(filas))
+            else:
+                recorrer(ch)
+
+    recorrer(root)
+    return lineas
+
+
+def _decodificar_texto(datos: bytes) -> str:
+    if datos.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return datos.decode("utf-16")
+    for cod in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return datos.decode(cod)
+        except UnicodeDecodeError:
+            continue
+    return datos.decode("utf-8", errors="replace")
+
+
+def _texto_rtf(datos: bytes) -> list[tuple[str, bool | None]]:
+    from striprtf.striprtf import rtf_to_text
+
+    crudo = datos.decode("latin-1")  # el RTF es ASCII; los acentos vienen como \'e1 o \uNNNN
+    m = re.search(r"\\ansicpg(\d+)", crudo)
+    cod = f"cp{m.group(1)}" if m else "cp1252"
+    try:
+        texto = rtf_to_text(crudo, encoding=cod, errors="replace")
+    except LookupError:
+        texto = rtf_to_text(crudo, errors="replace")
+    filas = []
+    for linea in texto.splitlines():
+        if "|" in linea:
+            filas.append([c for c in linea.split("|")])
+        else:
+            filas.append([linea])
+    return _filas_a_lineas(filas)
+
+
+STRICT_W = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+
+
+def _texto_docx_xml(datos: bytes) -> list[tuple[str, bool]]:
+    """Lectura de respaldo: abre el .docx como zip y lee el XML del documento directamente.
+    Sirve para archivos que python-docx no acepta (formato "Strict", partes mal declaradas, etc.)."""
+    import zipfile
+    from lxml import etree
+
+    try:
+        z = zipfile.ZipFile(io.BytesIO(datos))
+    except zipfile.BadZipFile:
+        raise ValueError("el archivo no es un documento de Word válido (.docx). "
+                         "Ábralo en Word y use Archivo > Guardar como > Documento de Word (.docx).")
+    nombres = z.namelist()
+    parte = None
+    if "[Content_Types].xml" in nombres:
+        ct = z.read("[Content_Types].xml").decode("utf-8", "replace")
+        m = re.search(r'PartName="/([^"]+)"\s+ContentType="[^"]*(?:document\.main|template\.main|macroEnabled\.main)', ct)
+        if m and m.group(1) in nombres:
+            parte = m.group(1)
+    if parte is None:
+        parte = next((n for n in nombres if re.match(r"^word/document\d*\.xml$", n)), None)
+    if parte is None:
+        parte = next((n for n in nombres if n.startswith("word/") and n.endswith(".xml")
+                      and b"<w:body" in z.read(n)), None)
+    if parte is None:
+        raise ValueError("el archivo no contiene texto de Word. "
+                         "Ábralo en Word y use Archivo > Guardar como > Documento de Word (.docx).")
+    xml = z.read(parte).replace(STRICT_W.encode(), W[1:-1].encode())
+    root = etree.fromstring(xml, etree.XMLParser(recover=True, huge_tree=True))
+    body = root.find(W + "body")
+    if body is None:
+        body = root
+
+    def txt(el):
+        return limpiar("".join(t.text or "" for t in el.iter(W + "t")))
+
+    lineas = []
+    for el in body.iterchildren():
+        if el.tag == W + "p":
+            t = txt(el)
+            if not t:
+                continue
+            estilo = el.find(f"{W}pPr/{W}pStyle")
+            est = (estilo.get(W + "val") or "").lower() if estilo is not None else ""
+            runs = [r for r in el.iter(W + "r") if "".join(x.text or "" for x in r.iter(W + "t")).strip()]
+            negrita = bool(runs) and all(r.find(f"{W}rPr/{W}b") is not None for r in runs)
+            lineas.append((t, "heading" in est or "titulo" in est or "ttulo" in est or (negrita and len(t) <= 100)))
+        elif el.tag == W + "tbl":
+            for tr in el.iter(W + "tr"):
+                celdas = [txt(tc) for tc in tr.findall(W + "tc")]
+                celdas = [c for c in celdas if c]
+                if not celdas:
+                    continue
+                if len(celdas) == 2 and len(celdas[0]) <= 80:
+                    k = celdas[0].rstrip(":")
+                    if len(celdas[1]) > 120:
+                        lineas += [(k, True), (celdas[1], False)]
+                    else:
+                        lineas.append((f"{k}: {celdas[1]}", False))
+                elif len(celdas) == 1:
+                    lineas.append((celdas[0], len(celdas[0]) <= 60 and celdas[0].isupper()))
+                else:
+                    lineas.append((" | ".join(celdas), False))
+    return lineas
+
+
+def extraer_estado_avance(nombre: str, datos: bytes) -> EstadoAvance:
+    ext = Path(nombre).suffix.lower()
+    lineas = None
+    if ext in (".doc", ".dot"):
+        convertido = _a_docx_con_word(datos, ext) or _a_docx_con_libreoffice(datos, ext)
+        if convertido:
+            datos, ext = convertido, ".docx"
+        else:
+            try:
+                lineas = _texto_doc_binario(datos)
+            except Exception:  # noqa: BLE001
+                if datos[:4] == b"PK\x03\x04":  # en realidad es un .docx con otra extensión
+                    ext = ".docx"
+                elif datos.lstrip()[:5] == b"{\\rtf":
+                    ext = ".rtf"
+                else:
+                    raise ValueError("no se pudo leer este .doc. Ábralo en Word y use Archivo > Guardar como > "
+                                     "Documento de Word (.docx).")
+    if lineas is not None:
+        pass
+    elif ext in (".docx", ".docm", ".dotx"):
+        try:
+            lineas = _texto_docx(datos)
+        except Exception:  # noqa: BLE001  archivo .docx poco común: lectura de respaldo
+            lineas = _texto_docx_xml(datos)
+        if not lineas:
+            lineas = _texto_docx_xml(datos)
+        if not lineas:
+            convertido = _a_docx_con_libreoffice(datos, ".docx")
+            if convertido:
+                lineas = _texto_docx(convertido)
+        if not lineas:
+            raise ValueError("no se encontró texto en el documento. Revise que sea el estado de avance "
+                             "y que no sea una imagen escaneada.")
+    elif ext == ".pdf":
+        from pypdf import PdfReader
+        r = PdfReader(io.BytesIO(datos))
+        lineas = _texto_plano("\n".join(p.extract_text() or "" for p in r.pages))
+    elif ext in (".txt", ".md", ".csv"):
+        lineas = _texto_plano(_decodificar_texto(datos))
+    elif ext == ".odt":
+        try:
+            lineas = _texto_odt(datos)
+        except Exception:  # noqa: BLE001
+            conv = _a_docx_con_word(datos, ext) or _a_docx_con_libreoffice(datos, ext)
+            if not conv:
+                raise ValueError("no se pudo leer este .odt. Guárdelo como .docx y vuelva a subirlo.")
+            lineas = _texto_docx(conv)
+    elif ext == ".rtf":
+        try:
+            lineas = _texto_rtf(datos)
+        except Exception:  # noqa: BLE001
+            conv = _a_docx_con_word(datos, ext) or _a_docx_con_libreoffice(datos, ext)
+            if not conv:
+                raise ValueError("no se pudo leer este .rtf. Guárdelo como .docx y vuelva a subirlo.")
+            lineas = _texto_docx(conv)
+    else:
+        raise ValueError(f"formato no soportado ({ext}). Use DOCX, DOC, PDF, TXT, ODT o RTF.")
+    if not lineas:
+        raise ValueError("no se encontró texto en el documento. Si es un PDF escaneado (una imagen), "
+                         "la app no puede leerlo.")
+
+    lineas = _normalizar_etiquetas(lineas)
+    texto = "\n".join(t for t, _ in lineas)
+    return EstadoAvance(texto, _dividir_apartados(lineas))
+
+
+def _parece_titulo(t: str) -> bool:
+    if len(t) > 90:
+        return False
+    letras = [c for c in t if c.isalpha()]
+    mayus = letras and sum(c.isupper() for c in letras) / len(letras) > 0.8
+    numerado = re.match(r"^([IVX]+|\d+|[a-zA-Z])[\.\)]\s+\S", t) is not None and len(t) <= 70
+    dos_puntos = t.endswith(":") and len(t) <= 80
+    return bool(mayus or numerado or dos_puntos)
+
+
+def _dividir_apartados(lineas) -> list[Apartado]:
+    apartados: list[Apartado] = []
+    titulo, cuerpo = "Inicio", []
+
+    def cerrar():
+        if cuerpo:
+            txt = ""
+            for linea in cuerpo:  # une líneas cortadas (PDF) y separa párrafos
+                if not txt:
+                    txt = linea
+                elif re.search(r"[\.:;!?]$", txt):
+                    txt += "\n" + linea
+                else:
+                    txt += " " + linea
+            apartados.append(Apartado(titulo, txt.strip()))
+
+    for k, (t, es_titulo) in enumerate(lineas):
+        if es_titulo is None:
+            es_titulo = _parece_titulo(t)
+            if not es_titulo and len(t) <= 70 and not re.search(r"[\.,;]$", t) and t[:1].isupper() \
+                    and k + 1 < len(lineas) and len(lineas[k + 1][0]) >= 60 \
+                    and not re.match(r"^[^:]{2,45}:\s", t):
+                es_titulo = True
+        # "Tema: texto largo" en una misma línea -> apartado propio
+        m = re.match(r"^([^:]{3,70}):\s+(.{100,})$", t)
+        if not es_titulo and re.match(r"^[^:]{2,45}:\s+.{1,99}$", t):
+            continue  # dato "Etiqueta: valor" (identificación), no es un apartado
+        if not es_titulo and m:
+            cerrar()
+            titulo, cuerpo = m.group(1), [m.group(2)]
+            continue
+        if es_titulo:
+            cerrar()
+            titulo, cuerpo = t.rstrip(":"), []
+        else:
+            cuerpo.append(t)
+    cerrar()
+    return apartados
+
+
+# --------------------------------------------------------------------------- propuesta de valores
+PATRONES_ID = {
+    "nombre_estudiante": r"(?:nombre(?:s)?(?: y apellidos)?(?: completo)?(?: del? (?:la |el )?(?:estudiante|alumn[oa](?:\(a\))?))?|estudiante|alumn[oa](?:\(a\))?)\s*[:\-]\s*(.+)",
+    "run_estudiante": r"\b(?:run|rut)\b(?: del? (?:la |el )?(?:estudiante|alumn[oa]))?\s*[:\-]?\s*(\d{1,2}\.?\d{3}\.?\d{3}\s*-\s*[\dkK])",
+    "fecha_nacimiento": r"fecha de nacimiento\s*[:\-]\s*([0-9]{1,2}[/\-\.][0-9]{1,2}[/\-\.][0-9]{2,4}|.+)",
+    "edad": r"\bedad\b\s*[:\-]\s*(.+)",
+    "curso": r"\bcurso(?: actual)?(?: ?/ ?nivel)?\s*[:\-]\s*(.+)",
+    "establecimiento": r"(?:establecimiento(?: educacional)?|escuela|colegio|liceo)\s*[:\-]\s*(.+)",
+    "rbd": r"\brbd\b\s*[:\-]?\s*([\d\-]+)",
+    "director": r"director(?:\(a\)|a)?\s*[:\-]\s*(.+)",
+    "nombre_profesional": r"(?:profesional(?: responsable)?|educador(?:a)? diferencial|profesor(?:a)? diferencial|docente(?: pie| diferencial)?|especialista|elaborado por|responsable)\s*[:\-]\s*(.+)",
+    "profesion": r"(?:profesi[oó]n|especialidad)\s*[:\-]\s*(.+)",
+    "cargo": r"\bcargo\b\s*[:\-]\s*(.+)",
+    "fono": r"(?:fono|tel[eé]fono)\s*[:\-]\s*([\d\s\+\-]{6,})",
+    "email": r"([\w\.\-]+@[\w\.\-]+\.\w+)",
+    "fecha_registro": r"\bfecha(?: de (?:emisi[oó]n|elaboraci[oó]n|informe))?\s*[:\-]\s*([0-9]{1,2}[/\-\.][0-9]{1,2}[/\-\.][0-9]{2,4})",
+    "anio": r"\ba[nñ]o(?: escolar| actual| lectivo)?\s*[:\-]?\s*(20\d\d)\b",
+    "fecha_diagnostico": r"fecha (?:de )?(?:emisi[oó]n )?(?:del? )?diagn[oó]stico\s*[:\-]\s*(\S+)",
+}
+
+TEMAS = {
+    "progreso": ["progres", "avance", "logr", "cambio", "evolucion", "fortaleza", "desempeno", "mejor"],
+    "dificultad": ["dificultad", "no logr", "debilidad", "por lograr", "en proceso", "descend",
+                   "requiere continuar", "necesidad", "nee"],
+    "enfasis": ["enfasis", "sugerencia", "recomendac", "proximo periodo", "desafio", "proyeccion",
+                "continuar trabajando", "metas", "objetivos"],
+    "familia": ["familia", "hogar", "apoderad", "padre", "madre"],
+    "lectura": ["lectura", "lector", "leer"],
+    "escritura": ["escritura", "escrib", "ortograf", "caligraf"],
+    "matematica": ["matematic", "calculo", "operaciones"],
+    "lenguaje": ["lenguaje", "comunicacion", "habla", "expresiv", "comprensiv", "fonolog",
+                 "morfosint", "semantic", "pragmatic", "oral"],
+    "social": ["social", "interaccion", "convivencia", "socioafectiv", "emocional", "afectiv"],
+    "cognitiva": ["cognitiv", "atencion", "memoria", "funciones ejecutivas", "razonamiento"],
+    "motora": ["motor", "motriz"],
+    "sensorial": ["sensorial"],
+    "curricular": ["curricular", "asignatura", "academic", "contenidos", "aula", "escolar"],
+    "estrategias": ["estrategia", "metodolog"],
+    "apoyos": ["apoyo", "adecuacion", "paci"],
+    "observaciones": ["observacion", "comentario"],
+    "evaluacion": ["instrumento", "prueba", "test", "evaluacion aplicada", "resultados", "puntaje"],
+    "conducta": ["conducta", "comportamiento", "autorregulacion", "impulsiv", "hiperactiv"],
+    "autonomia": ["autonom", "autocuidado", "habitos", "desempeno personal"],
+    "decision": ["egreso", "continuidad", "decision"],
+}
+VACIAS = set("de la el los las del en y a con para por que su sus se al o un una es lo como".split())
+
+
+GENERICOS = {"progreso", "dificultad", "enfasis", "observaciones", "apoyos", "decision"}
+
+
+def temas_de(texto: str) -> set[str]:
+    n = norm(texto)
+    sin_no = re.sub(r"\bno (logr|alcanz)\w*", " ", n)
+    r = {t for t, kws in TEMAS.items()
+         if any(re.search(r"\b" + re.escape(k), sin_no if t == "progreso" else n) for k in kws)}
+    return r
+
+
+def peso(temas: set[str]) -> float:
+    return sum(1 if t in GENERICOS else 3 for t in temas)
+
+
+def temas_campo(c: "Campo") -> set[str]:
+    t = temas_de(c.etiqueta)
+    if len(c.etiqueta) <= 45:
+        t |= temas_de(c.contexto)
+    return t
+
+
+def _palabras(texto: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"[a-zñ]{4,}", norm(texto)) if w not in VACIAS}
+
+
+def proponer_valores(campos: list[Campo], ea: EstadoAvance) -> dict[int, object]:
+    valores: dict[int, object] = {}
+
+    # 1) Datos de identificación por patrones "Etiqueta: valor"
+    encontrados: dict[str, str] = {}
+    for linea in ea.texto.splitlines():
+        ln = linea.strip()
+        for clave, pat in PATRONES_ID.items():
+            if clave in encontrados:
+                continue
+            m = re.search(pat, ln, flags=re.IGNORECASE)
+            if m:
+                v = limpiar(m.group(1))
+                # cortar en el siguiente "Etiqueta:" si viene todo en una línea
+                v = re.split(r"\s{2,}|\s\|\s|\s(?=[A-ZÁÉÍÓÚ][\wáéíóú\.\s]{1,25}:)", v)[0].strip(" ,;")
+                if v and len(v) <= 120:
+                    encontrados[clave] = v
+    for c in campos:
+        if c.clave and c.clave in encontrados:
+            v = encontrados[c.clave]
+            if c.clave == "anio" and norm(c.etiqueta).endswith(" 20"):
+                v = v[2:]  # "AÑO ESCOLAR 20__"
+            valores[c.idx] = v
+
+    # 2) Apartados por tema -> campo de respuesta extensa más parecido
+    largos = [c for c in campos if c.tipo == "texto" and c.largo and not c.clave and " · " not in c.etiqueta
+              and not norm(c.etiqueta).startswith(("diagnostico", "senale el numero"))]
+    asignados: dict[int, list[Apartado]] = {}
+    for ap in ea.apartados:
+        if norm(ap.titulo) in ("inicio",) and len(ap.contenido) < 80:
+            continue
+        if len(ap.contenido) < 25:
+            continue
+        t_ap = temas_de(ap.titulo) or temas_de(ap.contenido[:200])
+        if not t_ap:
+            continue
+        p_ap = _palabras(ap.titulo + " " + ap.contenido[:300])
+        mejor, mejor_c = (0.0, 0), None
+        for c in largos:
+            t_c = temas_campo(c)
+            comunes = t_ap & t_c
+            if not comunes:
+                continue
+            puntaje = (peso(comunes) - 0.3 * peso(t_c - t_ap), len(p_ap & _palabras(c.etiqueta)))
+            if puntaje > mejor:
+                mejor, mejor_c = puntaje, c
+        if mejor_c is not None and mejor[0] >= 0.5:
+            asignados.setdefault(mejor_c.idx, []).append(ap)
+
+    for idx, aps in asignados.items():
+        if len(aps) == 1:
+            valores[idx] = aps[0].contenido
+        else:
+            valores[idx] = "\n".join(f"{a.titulo}: {a.contenido}" for a in aps)
+    return valores
+
+
+# --------------------------------------------------------------------------- rellenar
+def _rpr_de(run):
+    rpr = run.find(W + "rPr")
+    return copy.deepcopy(rpr) if rpr is not None else None
+
+
+def _poner_texto(fc, valor: str):
+    run_ini = ancestro(fc, W + "r")
+    p = run_ini.getparent()
+    hermanos = list(p)
+    i = hermanos.index(run_ini)
+    sep, fin = None, None
+    for j in range(i + 1, len(hermanos)):
+        fcs = hermanos[j].find(W + "fldChar")
+        if fcs is not None:
+            t = fcs.get(W + "fldCharType")
+            if t == "separate" and sep is None:
+                sep = j
+            elif t == "end":
+                fin = j
+                break
+    if sep is None or fin is None:
+        return False
+    resultado = [h for h in hermanos[sep + 1:fin] if h.tag == W + "r"]
+    rpr = _rpr_de(hermanos[sep])
+    for r in resultado:
+        p.remove(r)
+    nuevo = p.makeelement(W + "r", {})
+    if rpr is not None:
+        nuevo.append(rpr)
+    for k, linea in enumerate(str(valor).split("\n")):
+        if k:
+            nuevo.append(nuevo.makeelement(W + "br", {}))
+        t = nuevo.makeelement(W + "t", {})
+        t.text = linea
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        nuevo.append(t)
+    hermanos[sep].addnext(nuevo)
+    # sin límite de caracteres
+    ti = fc.find(W + "ffData/" + W + "textInput")
+    if ti is not None:
+        for ml in ti.findall(W + "maxLength"):
+            ti.remove(ml)
+    # que la fila crezca con el texto
+    tr = ancestro(fc, W + "tr")
+    if tr is not None:
+        h = tr.find(W + "trPr/" + W + "trHeight")
+        if h is not None and h.get(W + "hRule") == "exact":
+            h.set(W + "hRule", "atLeast")
+    return True
+
+
+def _marcar(fc, marcado: bool):
+    cb = fc.find(W + "ffData/" + W + "checkBox")
+    for ch in cb.findall(W + "checked"):
+        cb.remove(ch)
+    if marcado:
+        el = cb.makeelement(W + "checked", {})
+        el.set(W + "val", "1")
+        cb.append(el)
+
+
+_CONTENEDORES_LADO = {"tcBorders", "tblBorders", "pBdr", "tblCellMar", "tcMar", "tblPrEx"}
+_LADO = {"start": "left", "end": "right"}
+
+
+def _compatibilidad_word(datos: bytes) -> bytes:
+    """Cambia la notación nueva (start/end) por la clásica (left/right) que entienden
+    todas las versiones de Word. Sin esto, Word 2010 o anterior muestra
+    'error en la línea 2, columna ...' al abrir el archivo."""
+    import zipfile
+    from lxml import etree
+
+    zin = zipfile.ZipFile(io.BytesIO(datos))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.startswith("word/") and item.filename.endswith(".xml"):
+                root = etree.fromstring(data)
+                cambiado = False
+                for el in root.iter():
+                    if not isinstance(el.tag, str) or not el.tag.startswith(W):
+                        continue
+                    local = el.tag[len(W):]
+                    padre = el.getparent()
+                    if local in _LADO and padre is not None and padre.tag[len(W):] in _CONTENEDORES_LADO:
+                        el.tag = W + _LADO[local]
+                        cambiado = True
+                    if local == "ind":
+                        for a, b in (("start", "left"), ("end", "right"),
+                                     ("startChars", "leftChars"), ("endChars", "rightChars")):
+                            if el.get(W + a) is not None:
+                                el.set(W + b, el.attrib.pop(W + a))
+                                cambiado = True
+                    if local in ("jc", "lvlJc") and el.get(W + "val") in _LADO:
+                        el.set(W + "val", _LADO[el.get(W + "val")])
+                        cambiado = True
+                if cambiado:
+                    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            zout.writestr(item, data)
+    return out.getvalue()
+
+
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def rellenar(ruta_plantilla, valores: dict[int, object]) -> bytes:
+    d = docx.Document(str(ruta_plantilla))
+    comienzos = _comienzos(d.element.body)
+    for idx, v in valores.items():
+        if idx >= len(comienzos):
+            continue
+        fc = comienzos[idx]
+        if fc.find(W + "ffData/" + W + "checkBox") is not None:
+            _marcar(fc, bool(v))
+        elif v not in (None, ""):
+            _poner_texto(fc, _CTRL.sub("", str(v).replace("\r\n", "\n").replace("\r", "\n")))
+    out = io.BytesIO()
+    d.save(out)
+    return _compatibilidad_word(out.getvalue())
+
+
+# --------------------------------------------------------------------------- .doc con Word
+def word_disponible() -> bool:
+    """True solo en Windows con Microsoft Word instalado (en la versión web no existe)."""
+    import sys
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Word.Application\CLSID"))
+        return True
+    except OSError:
+        return False
+
+
+def rellenar_doc_con_word(tipo: str, campos: list[Campo], valores: dict[int, object]) -> bytes:
+    """Rellena la plantilla original .doc usando Microsoft Word (solo Windows con Word).
+    El resultado conserva exactamente el formato del modelo."""
+    import json
+
+    original = CARPETA_PLANTILLAS / "originales" / f"{tipo}.doc"
+    script = Path(__file__).parent / "llenar_doc_word.ps1"
+    tipos = {c.idx: c.tipo for c in campos}
+    lista = []
+    for idx, v in valores.items():
+        if tipos.get(idx) == "casilla":
+            lista.append({"i": idx, "tipo": "casilla", "v": bool(v)})
+        elif v not in (None, ""):
+            lista.append({"i": idx, "tipo": "texto", "v": _CTRL.sub("", str(v))})
+    with tempfile.TemporaryDirectory() as tmp:
+        js = Path(tmp) / "valores.json"
+        js.write_text(json.dumps({"total": len(campos), "campos": lista}, ensure_ascii=False), encoding="utf-8")
+        salida = Path(tmp) / "FUR.doc"
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                            str(original.resolve()), str(js), str(salida)],
+                           capture_output=True, timeout=300,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not salida.exists():
+            err = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+            raise RuntimeError(err[-400:] or "Word no generó el archivo")
+        return salida.read_bytes()
