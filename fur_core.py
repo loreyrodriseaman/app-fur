@@ -1492,3 +1492,492 @@ def completar_evaluacion_apoyos(campos: list[Campo], ea: "EstadoAvance", valores
             valores[c.idx] = texto
         elif re.search(r"requiere (nuevos|otros) apoyos|describa los nuevos apoyos", et):
             valores[c.idx] = parrafo_nuevos_apoyos(ea, tipo, nombre)
+
+
+# --------------------------------------------------------------------------- redacción técnica (rol: educación diferencial)
+# Reescribe lo que viene en los informes con un lenguaje técnico-pedagógico y completa los campos
+# que quedan en blanco con textos propios de la educación diferencial. No usa servicios externos.
+
+AREAS_R = {
+    "lectura": r"\blee\b|lectur|lector|\bleer\b|decodific|fluidez|palabras por minuto",
+    "escritura": r"escrit|escrib|ortograf|caligraf|produccion de textos|redact|omision|sustitucion|segmentacion",
+    "matematica": r"matematic|calculo|numer|adicion|sustraccion|multiplic|division|problemas|\bsum|\brest[ao]",
+    "expresivo": r"expresiv|vocabulario|articula|morfosint|relat|narra|\bhabla\b",
+    "comprensivo": r"comprensiv|comprende (instrucciones|ordenes|preguntas)|comprension oral|instrucciones",
+    "pragmatico": r"pragmatic|comunicativ|turnos|conversaci|intencion comunicativa",
+    "fonologico": r"fonolog|silab",
+    "atencion": r"atencion|atencional|concentra|distrae|distraccion",
+    "impulsividad": r"impulsiv|esperar (su )?turno|interrump|autorregul|frustraci",
+    "hiperactividad": r"inquiet|hiperactiv|se levanta",
+    "social": r"social|companer|\bpares\b|interacc|en grupo|convivencia",
+    "emocional": r"emocion|autoestima|motivad|motivacion|\bsegur|confianza",
+    "conducta": r"conduct|comportamiento|normas|rutinas|regulaci",
+    "autonomia": r"autonom|autocuidado|habitos|independ|vida diaria|menor apoyo",
+    "participacion": r"particip|levanta la mano|opina",
+    "familia": r"familia|madre|padre|apoderad|hogar|en casa|tutor",
+    "sensorial": r"sensorial|tactil|vestibular|ruido",
+    "motora": r"motor[ae]?s?\b|motric|grafomot",
+    "cognitiva": r"cognitiv|memoria|razonamiento|funciones ejecutivas|planific|wisc|\bcit\b",
+    "comunicacion": r"comunicaci|verbal|lenguaje oral",
+}
+AREA_NOMBRE = {
+    "lectura": "lectura", "escritura": "escritura", "matematica": "matemática",
+    "expresivo": "lenguaje expresivo", "comprensivo": "comprensión del lenguaje",
+    "pragmatico": "uso social del lenguaje", "fonologico": "conciencia fonológica", "atencion": "atención",
+    "impulsividad": "autorregulación", "hiperactividad": "control de la inquietud motora",
+    "social": "interacción social", "emocional": "motivación y seguridad personal",
+    "conducta": "adaptación a normas y rutinas", "autonomia": "autonomía", "participacion": "participación en clases",
+    "familia": "participación familiar", "sensorial": "procesamiento sensorial", "motora": "habilidades motoras",
+    "cognitiva": "habilidades cognitivas", "comunicacion": "comunicación",
+}
+ENFASIS_AREA = {
+    "lectura": "Fortalecer la fluidez y la comprensión lectora, avanzando hacia la realización de inferencias y la lectura de textos más extensos.",
+    "escritura": "Fortalecer la producción de textos con coherencia y cohesión, la ortografía y la correcta segmentación de palabras.",
+    "matematica": "Reforzar la resolución de problemas, el cálculo y la comprensión de las operaciones con apoyo de material concreto.",
+    "expresivo": "Ampliar el vocabulario y favorecer la construcción de oraciones completas y relatos ordenados.",
+    "comprensivo": "Fortalecer la comprensión de instrucciones, preguntas y textos orales de complejidad creciente.",
+    "pragmatico": "Favorecer el respeto de turnos, la mantención del tema en la conversación y el uso del lenguaje en distintos contextos.",
+    "fonologico": "Reforzar la conciencia fonológica, especialmente la segmentación y manipulación de sílabas y fonemas.",
+    "atencion": "Favorecer la atención sostenida mediante tareas segmentadas, pausas activas y apoyos visuales.",
+    "impulsividad": "Fortalecer la autorregulación y el respeto de turnos mediante normas claras, anticipación y refuerzo positivo.",
+    "hiperactividad": "Canalizar la inquietud motora con pausas activas, responsabilidades dentro de la sala y tiempos de trabajo acotados.",
+    "social": "Favorecer la interacción con sus pares mediante el trabajo colaborativo y juegos reglados.",
+    "emocional": "Fortalecer su autoestima académica y la tolerancia a la frustración frente a tareas desafiantes.",
+    "conducta": "Mantener rutinas claras y anticipadas, y reforzar positivamente el cumplimiento de normas.",
+    "autonomia": "Promover la autonomía en sus rutinas escolares y en la organización de sus materiales.",
+    "participacion": "Promover su participación activa en clases, dando oportunidades para opinar y exponer.",
+    "familia": "Mantener la comunicación periódica con el equipo PIE y reforzar en el hogar los hábitos de estudio y la lectura diaria.",
+    "sensorial": "Anticipar situaciones de sobrecarga sensorial y ofrecer espacios de calma cuando lo requiera.",
+    "motora": "Reforzar la motricidad fina y la grafomotricidad mediante actividades graduadas.",
+    "cognitiva": "Fortalecer las funciones ejecutivas, la memoria de trabajo y las estrategias de planificación.",
+    "comunicacion": "Favorecer la comunicación funcional en distintos contextos, apoyándose en recursos visuales.",
+}
+AREAS_DIAG = {
+    "DEA": ["lectura", "escritura", "matematica"],
+    "DI": ["autonomia", "social", "lectura", "matematica"],
+    "FIL": ["lectura", "escritura", "matematica", "cognitiva"],
+    "TDA": ["atencion", "impulsividad", "conducta"],
+    "TEA": ["comunicacion", "social", "conducta"],
+    "TL": ["expresivo", "comprensivo", "pragmatico"],
+}
+AMBITOS_OTROS = {
+    "DEA": "Lectoescritura y razonamiento matemático", "DI": "Autonomía y habilidades adaptativas",
+    "FIL": "Funciones cognitivas y hábitos de estudio", "TDA": "Atención y funciones ejecutivas",
+    "TL": "Lenguaje oral y comprensión", "TEA": "Comunicación y habilidades sociales",
+}
+RECOMENDACIONES_AULA = {
+    "DEA": "entregar instrucciones breves, leer en voz alta los enunciados, otorgar más tiempo en las evaluaciones y apoyar la escritura con pautas y modelos",
+    "DI": "priorizar objetivos funcionales según su PAI, utilizar material concreto y visual, y evaluar de manera diversificada",
+    "FIL": "graduar la complejidad de las tareas, utilizar ejemplos resueltos y repasar con frecuencia los contenidos clave",
+    "TDA": "ubicarle cerca de la docente, segmentar las tareas, incorporar pausas activas y reforzar positivamente sus logros",
+    "TEA": "anticipar los cambios de rutina, utilizar apoyos visuales e instrucciones concretas, y respetar sus tiempos de regulación",
+    "TL": "utilizar apoyos visuales, modelar el lenguaje, verificar la comprensión de instrucciones y permitir respuestas orales",
+}
+
+_COLOQUIAL = [
+    (r"\bmuy bien\b", "de forma destacada"), (r"\bbien\b", "adecuadamente"),
+    (r"\ble cuesta(n)?\b", "presenta dificultades para"), (r"\bno sabe\b", "aún no logra"),
+    (r"\bno puede\b", "aún no logra"), (r"\bsabe\b", "logra"), (r"\bmás o menos\b", "parcialmente"),
+    (r"\bla mam[aá]\b", "la madre"), (r"\bel pap[aá]\b", "el padre"), (r"\bmam[aá]\b", "madre"), (r"\bpap[aá]\b", "padre"),
+    (r"\bse porta mal\b", "presenta conductas disruptivas"),
+    (r"\bno pone atenci[oó]n\b", "presenta dificultades para mantener la atención"),
+    (r"\bflojo\b|\bfloja\b", "con baja motivación"), (r"\bharto\b", "bastante"), (r"\bla t[ií]a\b", "la educadora"),
+    (r"\bprofe\b", "docente"), (r"\bhemos trabajado\b", "se ha trabajado"), (r"\btrabajamos\b", "se trabajó"),
+    (r"\brealizamos\b", "se realizó"), (r"\bobservamos\b", "se observa"), (r"\bhemos observado\b", "se ha observado"),
+    (r"\bsugerimos\b", "se sugiere"), (r"\brecomendamos\b", "se recomienda"), (r"\baplicamos\b", "se aplicó"),
+]
+_TILDES = {
+    "mas": "más", "tambien": "también", "ademas": "además", "matematica": "matemática", "matematicas": "matemáticas",
+    "numeros": "números", "numero": "número", "dificil": "difícil", "facil": "fácil", "rapido": "rápido",
+    "rapida": "rápida", "lapiz": "lápiz", "periodo": "período", "basico": "básico",
+    "academico": "académico", "academica": "académica", "logico": "lógico", "silabas": "sílabas", "silaba": "sílaba",
+    "dia": "día", "dias": "días", "aun": "aún", "todavia": "todavía",
+    "ortografia": "ortografía", "caligrafia": "caligrafía", "psicologa": "psicóloga", "fonoaudiologa": "fonoaudióloga",
+    "fonologica": "fonológica", "comprension": "comprensión", "atencion": "atención",
+}
+_ENCABEZADOS = re.compile(r"\s(?=(?:Familia|Sugerencias|Dificultades|Avances|Logros|Observaciones|Fortalezas|"
+                          r"Debilidades|Estrategias|Desafíos|Desafios)\b)")
+_INSTRUCCION = re.compile(r"\b(describa|senale|senalar|indique|registre|refierase|resuma|adjunte|marque con|"
+                          r"escriba con letra|este recuadro|incluya si)\b")
+_DIF = re.compile(r"\b(aun|todavia)\b|persist|dificultad|no logra|no ha logrado|por lograr|en proceso|descendid|"
+                  r"bajo lo esperado|requiere apoyo|errores|le cuesta")
+_ENF = re.compile(r"enfasis|se sugiere|se recomienda|recomend|sugerencia|"
+                  r"^(mantener|continuar|reforzar|priorizar|fortalecer|favorecer|trabajar|potenciar)\b")
+_EVAL = re.compile(r"se aplic|evaluacion (psicologica|fonoaudiologica|pedagogica|psicopedagogica)|\bwisc|\btest\b|"
+                   r"prueba|puntaje|percentil|protocolo|instrumento|rango (promedio|normal)")
+_ESTRAT = re.compile(r"codocencia|se trabaj|estrategia|organizadores|aula de recursos|sesiones")
+
+
+@dataclass
+class Oracion:
+    texto: str
+    areas: set
+    polaridad: str  # logro | dificultad | enfasis
+    evaluacion: bool
+    estrategia: bool
+
+
+def pulir(texto: str, nombre: str = "") -> str:
+    """Mejora la redacción de una frase: lenguaje técnico, mayúscula inicial y punto final."""
+    t = re.sub(r"\s+", " ", str(texto or "")).strip(" -•*·\t")
+    if not t:
+        return ""
+    for pat, rep in _COLOQUIAL:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(\w{2,})([cs])ion\b", r"\1\2ión", t)
+    for sin, con in _TILDES.items():
+        t = re.sub(r"\b" + sin + r"\b", con, t)
+        t = re.sub(r"\b" + sin.capitalize() + r"\b", con.capitalize(), t)
+    if nombre:
+        t = re.sub(r"^(el niño|la niña|el alumno|la alumna|el estudiante|la estudiante|el menor|la menor)\b",
+                   nombre.split()[0], t, flags=re.IGNORECASE)
+        partes = nombre.split()
+        if len(partes) > 1:
+            t = t.replace(nombre, partes[0])
+    t = re.sub(r"^(reforzar|mantener|continuar|fortalecer|favorecer|trabajar|potenciar|dar|priorizar|estimular|"
+               r"promover|apoyar|incorporar)\b", lambda m: "Se sugiere " + m.group(1).lower(), t, flags=re.IGNORECASE)
+    t = re.sub(r"\s+([,.;:])", r"\1", t).rstrip(" ,;:")
+    if not t:
+        return ""
+    t = t[0].upper() + t[1:]
+    if t[-1] not in ".!?":
+        t += "."
+    return t
+
+
+def _oraciones(ea: "EstadoAvance", nombre: str) -> list[Oracion]:
+    vistas, r = set(), []
+    for ap in ea.apartados:
+        tit = norm(ap.titulo)
+        if _INSTRUCCION.search(tit):
+            continue
+        for linea in ap.contenido.splitlines():
+            if "|" in linea or _INSTRUCCION.search(norm(linea)):
+                continue  # tablas o instrucciones de formularios
+            piezas, tit_local = [], tit
+            for trozo in _ENCABEZADOS.split(linea):
+                m = re.match(r"(Familia|Sugerencias|Dificultades|Avances|Logros|Observaciones|Fortalezas|Debilidades|"
+                             r"Estrategias|Desaf[ií]os)\b[:\s]*", trozo)
+                if m:
+                    tit_local = norm(m.group(1))
+                    trozo = trozo[m.end():]
+                piezas += [(f, tit_local) for f in re.split(r"(?<=[.;!?])\s+", trozo)]
+            for frase, tit in piezas:
+                n = norm(frase)
+                if len(n) < 20 or n in vistas or _DATOS.search(n):
+                    continue
+                vistas.add(n)
+                pulida = pulir(frase, nombre)
+                n = norm(pulida)
+                areas = {a for a, p in AREAS_R.items() if re.search(p, n)}
+                if "familia" in tit or "hogar" in tit:
+                    areas.add("familia")
+                if _ENF.search(n) or re.search(r"sugerencia|enfasis|proximo periodo", tit):
+                    pol = "enfasis"
+                elif _DIF.search(n) or re.search(r"no logr|dificultad", tit):
+                    pol = "dificultad"
+                else:
+                    pol = "logro"
+                r.append(Oracion(pulida, areas, pol, bool(_EVAL.search(n)),
+                                 bool(_ESTRAT.search(n))))
+    return r
+
+
+_DATOS = re.compile(r"\d[\d\s]{6,}|@|\bfono\b|equipo que particip|\brun\b|\brut\b|fecha de nacimiento")
+_INSTRUMENTOS = re.compile(r"\b(?:WISC|WPPSI|WAIS|ADOS|ADI-R|M-CHAT|TEPSI|TECAL|STSG|PECFO|IDTEL|TEPROSIF|"
+                           r"EVAL[UÚ]A|CLP|CEPA|CONNERS|SNAP|PROLEC|PROESC|ABAS|ICAP|VINELAND|BRIEF|BEVTA)"
+                           r"(?:[-‑ ]?(?:[IVX]+|\d+|R))?\b")
+_CONECTORES = ["", "Asimismo, ", "", "Además, ", "", "Por otra parte, "]
+
+
+def _unir(frases: list[str], proteger: set[str]) -> str:
+    salida = []
+    for i, f in enumerate(frases):
+        con = _CONECTORES[i % len(_CONECTORES)] if i else ""
+        primera = f.split()[0] if f.split() else ""
+        if con and primera not in proteger and not primera.isupper() and len(primera) > 1:
+            f = f[0].lower() + f[1:]
+        elif con:
+            con = ""
+        salida.append(con + f)
+    return " ".join(salida)
+
+
+def _areas_campo(texto: str) -> list[str] | None:
+    n = norm(texto)
+    reglas = [
+        (r"comportamiento en aula|interaccion con pares", ["atencion", "impulsividad", "hiperactividad", "conducta", "social"]),
+        (r"comunicacion verbal|lenguaje y comunicacion", ["expresivo", "comprensivo", "pragmatico", "comunicacion"]),
+        (r"^en la lectura$", ["lectura"]), (r"^en la escritura$", ["escritura"]),
+        (r"matematic", ["matematica"]) if len(n) < 45 else (r"^$", []),
+        (r"^atencion$", ["atencion"]), (r"^impulsividad$", ["impulsividad"]), (r"hiperactividad", ["hiperactividad"]),
+        (r"nivel expresivo", ["expresivo"]), (r"nivel comprensivo", ["comprensivo"]), (r"pragmatico", ["pragmatico"]),
+        (r"^otros$", ["emocional", "social", "autonomia", "participacion", "conducta"]),
+        (r"autonomia, participacion", ["autonomia", "participacion", "comunicacion", "social"]),
+        (r"lectura, escritura", ["lectura", "escritura", "matematica"]),
+        (r"comportamiento en aula|interaccion con pares", ["atencion", "impulsividad", "hiperactividad", "conducta", "social"]),
+        (r"desarrollo del lenguaje", ["expresivo", "comprensivo", "pragmatico", "fonologico", "comunicacion"]),
+        (r"desempeno personal y social", ["autonomia", "social", "emocional", "participacion", "conducta"]),
+        (r"tactil|vestibular", ["sensorial"]),
+        (r"comunicacion verbal|lenguaje y comunicacion", ["expresivo", "comprensivo", "pragmatico", "comunicacion"]),
+        (r"area cognitiva", ["cognitiva", "atencion"]), (r"area motora", ["motora"]), (r"sensorial", ["sensorial"]),
+        (r"conducta|comportamiento", ["conducta", "emocional", "impulsividad"]),
+    ]
+    for pat, areas in reglas:
+        if areas and re.search(pat, n):
+            return areas
+    return None
+
+
+def _modo_campo(c: Campo) -> tuple[str, list[str] | None] | None:
+    et, ctx, sec = norm(c.etiqueta), norm(c.contexto or ""), norm(c.seccion or "")
+    corto = len(et) <= 45
+    if c.tipo != "texto" or c.clave or " · " in et or c.fila_prof:
+        return None
+    reglas = [
+        (r"^registre (fecha, )?resultados|^registre nuevas evaluaciones", "evaluacion"),
+        (r"^senale fuentes de informacion", "fuentes"),
+        (r"aplicacion de instrumento", "instrumentos"),
+        (r"indique modificaciones o (un )?nuevo diagnostico", "diag_sin_cambio"),
+        (r"aspecto importante de enfatizar respecto", "sintesis"),
+        (r"efectividad de las estrategias de apoyo", "familia_efectividad"),
+        (r"(enfasis.*familia|familia.*enfasis|apoyo a la familia)", "enfasis_familia"),
+        (r"participacion de la familia", "logro_familia"),
+        (r"estrategias de trabajo|nuevos apoyos|otros apoyos distintos", None),
+        (r"comentarios, observaciones y sugerencias", "comentarios_periodo"),
+        (r"^considerando los progresos", None),
+        (r"fundamentos de la decision", "fundamentos"),
+        (r"^comentarios, recomendaciones", "recomendaciones"),
+        (r"respecto del curso|implementados durante el periodo respecto del curso", "curso"),
+        (r"logros relevantes", "mixto"),
+        (r"no logrados|resuma las principales areas|mantiene dificultades", "dificultad"),
+        (r"^otro\(s\) \(especificar\)", "otros_docs"),
+        (r"^senale ambitos generales|^curricular general asignaturas", "ambitos_otros"),
+        (r"^observaciones$", "observaciones"),
+    ]
+    for pat, modo in reglas:
+        if re.search(pat, et):
+            return (modo, None) if modo else None
+    if "enfasis" in et and "familiar" in sec:
+        return "enfasis_familia", None
+    if "enfasis" in et:
+        return "enfasis", _areas_campo(et) or _areas_campo(sec)
+    if re.search(r"progresos|logrados|cambios mas relevantes|aprendizajes curriculares", et):
+        return "logro", _areas_campo(et) or _areas_campo(sec)
+    if corto and _areas_campo(et):
+        return ("enfasis" if "enfasis" in ctx else "logro"), _areas_campo(et)
+    return None
+
+
+def _lista_areas(areas) -> str:
+    nombres = [AREA_NOMBRE[a] for a in areas if a in AREA_NOMBRE]
+    return _lista(nombres) if nombres else ""
+
+
+def redactar_campos(campos: list[Campo], ea: "EstadoAvance", valores: dict[int, object], tipo: str,
+                    n_archivos: int = 1) -> None:
+    """Completa y reescribe los campos de desarrollo con redacción técnica de educación diferencial."""
+    nombre = next((str(valores[c.idx]) for c in campos if c.clave == "nombre_estudiante" and valores.get(c.idx)), "")
+    quien = nombre.split()[0] if nombre else "el/la estudiante"
+    proteger = set(nombre.split()) | {"Lenguaje", "Matemática", "PIE", "En", "La", "El"}
+    diag = NOMBRE_DIAG.get(tipo, "sus necesidades educativas especiales")
+    ors = _oraciones(ea, nombre)
+    texto_n = norm(ea.texto)
+
+    def sel(pols, areas=None, excluir_eval=True, maximo=5):
+        r = [o for o in ors if o.polaridad in pols and (areas is None or o.areas & set(areas))
+             and ("familia" in (areas or []) or "familia" not in o.areas)
+             and not (excluir_eval and (o.evaluacion or o.estrategia))]
+        return r[:maximo]
+
+    def areas_de(lista, limite=None):
+        vistos = []
+        for o in lista:
+            for a in AREAS_R:
+                if a in o.areas and a not in vistos and a != "familia" and (limite is None or a in limite):
+                    vistos.append(a)
+        return vistos
+
+    a_prog = areas_de(sel({"logro"}, maximo=20))
+    a_dif = areas_de(sel({"dificultad", "enfasis"}, maximo=20)) or AREAS_DIAG.get(tipo, [])
+    a_prog = [a for a in a_prog if a not in a_dif] or a_prog
+    egreso = bool(re.search(r"\begres", texto_n))
+    otros_doc_hecho = False
+    ultimo, ultima_sec = None, None
+
+    for c in campos:
+        modo_areas = _modo_campo(c)
+        if modo_areas is None:
+            continue
+        modo, areas = modo_areas
+        propias = _areas_campo(norm(c.etiqueta)) if modo in ("logro", "enfasis") else None
+        if c.seccion != ultima_sec:
+            ultimo, ultima_sec = None, c.seccion
+        if modo == "logro" and propias:
+            ultimo = propias
+        elif modo == "enfasis" and not propias and ultimo:
+            areas = ultimo
+        unico = areas is not None and len(areas) == 1
+        texto = ""
+        if modo == "logro":
+            s = sel({"logro"}, areas)
+            if s:
+                intro = "" if unico else f"Durante el período evaluado, {quien} ha mostrado avances en {_lista_areas(areas_de(s, areas)) or 'su proceso de aprendizaje'}. "
+                texto = intro + _unir([o.texto for o in s], proteger)
+            elif areas:
+                texto = f"Con los apoyos entregados, se observan avances graduales en {_lista_areas(areas)}, los que se seguirán monitoreando durante el próximo período."
+            else:
+                texto = (f"Durante el período evaluado, {quien} ha respondido favorablemente a los apoyos entregados, "
+                         "mostrando avances graduales en su proceso de aprendizaje y en su participación en el aula.")
+        elif modo == "dificultad":
+            tope = 2 if "sintesis" in norm(c.seccion or "") else 5  # celda pequeña en la síntesis
+            s = sel({"dificultad"}, areas, maximo=tope) or sel({"enfasis"}, areas, maximo=tope)
+            intro = f"Pese a los avances logrados, {quien} aún presenta necesidades de apoyo en {_lista_areas(areas_de(s) or a_dif)}. "
+            texto = intro + _unir([o.texto for o in s], proteger)
+        elif modo == "enfasis":
+            s = sel({"enfasis", "dificultad"}, areas)
+            if unico:
+                texto = _unir([o.texto for o in s], proteger) if s else ENFASIS_AREA.get(areas[0], "")
+            else:
+                obj = areas or a_dif
+                texto = (f"Para el próximo período se sugiere dar énfasis a {_lista_areas(areas_de(s, obj) or obj)}. "
+                         + (_unir([o.texto for o in s], proteger) if s else " ".join(ENFASIS_AREA[a] for a in obj[:3] if a in ENFASIS_AREA)))
+        elif modo == "mixto":
+            areas_m = ["participacion", "social", "emocional", "conducta", "autonomia"]
+            s = sel({"logro"}, areas_m, maximo=3) + sel({"dificultad"}, areas_m, maximo=2)
+            texto = (f"En el contexto escolar, {quien} " + ("presenta los siguientes logros y desafíos. " if s else
+                     "participa de las actividades de aula con los apoyos entregados, mostrando una disposición favorable al aprendizaje. ")
+                     + _unir([o.texto for o in s], proteger))
+        elif modo == "logro_familia":
+            s = sel({"logro", "enfasis"}, ["familia"])
+            texto = _unir([o.texto for o in s], proteger) if s else (
+                "La familia ha participado en el proceso educativo, manteniendo contacto con el equipo PIE y "
+                "apoyando las orientaciones entregadas para el trabajo en el hogar.")
+        elif modo == "enfasis_familia":
+            s = sel({"enfasis", "dificultad"}, ["familia"], maximo=2) + sel({"enfasis"}, maximo=2)
+            texto = (_unir([o.texto for o in s], proteger) + " " if s else "") + ENFASIS_AREA["familia"]
+        elif modo == "familia_efectividad":
+            s = sel({"logro", "enfasis"}, ["familia"], maximo=3)
+            texto = (("Las estrategias de apoyo implementadas con la familia han favorecido el proceso: "
+                      + _unir([o.texto for o in s], proteger) + " ") if s else
+                     "Se han entregado orientaciones a la familia para apoyar el proceso de aprendizaje en el hogar. ") + (
+                "Para el próximo período se recomienda mantener reuniones periódicas con el equipo PIE, "
+                "reforzar en el hogar los hábitos de estudio y mantener una comunicación fluida con la profesora jefe.")
+        elif modo == "evaluacion":
+            s = [o for o in ors if o.evaluacion][:4]
+            texto = (("Durante el período se realizaron las siguientes evaluaciones. " + _unir([o.texto for o in s], proteger) + " ")
+                     if s else "") + ("La educadora diferencial realizó la evaluación pedagógica mediante observación en aula, "
+                                      "revisión de trabajos y pruebas de aprendizaje, considerando además la información "
+                                      "aportada por el equipo de aula y la familia.")
+        elif modo == "instrumentos":
+            siglas = sorted(set(re.findall(_INSTRUMENTOS, ea.texto)))
+            texto = ", ".join(siglas[:4]) if siglas else "Pauta de observación y registro de trabajos en aula"
+        elif modo == "fuentes":
+            texto = "Aula común y aula de recursos"
+        elif modo == "diag_sin_cambio":
+            if not re.search(r"nuevo diagnostico|cambio de diagnostico|modifica\w* (el )?diagnostico", texto_n):
+                texto = f"Se mantiene el diagnóstico de {diag}."
+        elif modo == "sintesis":
+            texto = (f"{quien} ha mostrado avances en {_lista_areas(a_prog) or 'su proceso de aprendizaje'} con los apoyos "
+                     f"entregados; se mantiene la necesidad de apoyos especializados en {_lista_areas(a_dif)}.")
+        elif modo == "comentarios_periodo":
+            s = [o for o in sel({"enfasis"}, maximo=4) if not re.search(r"continuar en el pie|egres", norm(o.texto))][:3]
+            prom = next((o.texto for o in ors if re.search(r"promovid|promocion", norm(o.texto))), "")
+            texto = (_unir([o.texto for o in s], proteger) + " " if s else "") + (
+                f"Se sugiere que {quien} " + ("egrese del Programa de Integración Escolar, " if egreso else
+                                              "continúe en el Programa de Integración Escolar (PIE) durante el próximo período, ")
+                + "manteniendo la coordinación entre el equipo de aula y la familia. ") + (
+                prom or "Su promoción de curso se resolverá de acuerdo con el reglamento de evaluación y promoción del establecimiento.")
+        elif modo == "curso":
+            texto = ("El curso y el establecimiento han favorecido la disminución de barreras para el aprendizaje mediante "
+                     "el trabajo colaborativo en codocencia, la planificación con el Diseño Universal para el Aprendizaje "
+                     "(DUA), la diversificación de la enseñanza y de la evaluación, y la promoción de un clima de aula "
+                     "inclusivo y respetuoso de la diversidad.")
+        elif modo == "fundamentos":
+            texto = (f"La decisión se fundamenta en que {quien} ha logrado avances en {_lista_areas(a_prog) or 'su proceso de aprendizaje'}"
+                     + (", alcanzando los objetivos propuestos. " if egreso else
+                        f"; sin embargo, aún requiere apoyos especializados en {_lista_areas(a_dif)} para progresar en su "
+                        f"aprendizaje y participación, en relación con su {diag}. ")
+                     + "Se adjuntan como evidencia el informe de estado de avance y las evaluaciones del equipo.")
+        elif modo == "recomendaciones":
+            texto = (f"Para el aula, se recomienda {RECOMENDACIONES_AULA.get(tipo, 'mantener la enseñanza diversificada')}. "
+                     "Para la familia, se recomienda mantener rutinas de estudio en el hogar, la lectura diaria y la "
+                     "comunicación periódica con el equipo PIE.")
+        elif modo == "observaciones":
+            s = [o for o in ors if o.areas & {"emocional", "participacion"} and o.polaridad != "dificultad"][:2]
+            texto = (_unir([o.texto for o in s], proteger) + " " if s else "") + (
+                "Se sugiere continuar monitoreando sus avances en conjunto con el equipo de aula y la familia.")
+        elif modo == "otros_docs":
+            texto = "" if otros_doc_hecho else ("Informe de estado de avance e informes del equipo de aula"
+                                                 if n_archivos > 1 else "Informe de estado de avance")
+            otros_doc_hecho = True
+        elif modo == "ambitos_otros":
+            texto = AMBITOS_OTROS.get(tipo, "")
+        valores[c.idx] = texto.strip()
+
+    # síntesis: ¿cambios en el diagnóstico? NO · ¿se mantienen las NEE? SÍ · ¿requiere continuar con apoyos? SÍ
+    cambio = bool(re.search(r"nuevo diagnostico|cambio de diagnostico", texto_n))
+    pares = [c for c in campos if c.tipo == "casilla" and norm(c.etiqueta) in ("si", "no")
+             and "sintesis" in norm(c.seccion or "")]
+    for i in range(0, len(pares) - 1, 2):
+        si, no = pares[i], pares[i + 1]
+        respuesta = cambio if i == 0 else (not egreso if i == 4 else True)
+        valores[si.idx], valores[no.idx] = respuesta, not respuesta
+
+    # casillas de la decisión del equipo
+    for c in campos:
+        if c.tipo != "casilla":
+            continue
+        et = norm(c.etiqueta)
+        if et.startswith("el/la estudiante debe egresar"):
+            valores[c.idx] = egreso
+        elif et.startswith("el/la estudiante debe continuar") or (tipo == "TL" and et == "en el pie"):
+            valores[c.idx] = not egreso
+        elif et == "anual;":
+            valores[c.idx] = True
+
+    # pulir cualquier otro texto largo copiado de los informes
+    for c in campos:
+        v = valores.get(c.idx)
+        if c.tipo == "texto" and c.largo and isinstance(v, str) and v and _modo_campo(c) is None and not c.clave:
+            valores[c.idx] = " ".join(pulir(p, nombre) for p in re.split(r"\n+", v) if p.strip())
+
+
+FILAS_APOYO = {
+    "personal": ("Educadora diferencial en aula común y aula de recursos, con apoyo de los profesionales asistentes de la educación.",
+                 "Se sugiere mantener este apoyo, coordinado con la profesora jefe."),
+    "medios y recursos materiales": ("Material concreto, guías adaptadas, apoyos visuales y recursos tecnológicos.",
+                                     "Los recursos han facilitado su acceso a los aprendizajes."),
+    "organizativo": ("Codocencia en aula común, horas de aula de recursos y coordinación semanal del equipo de aula.",
+                     "Se sugiere mantener los tiempos de coordinación del equipo."),
+    "familiar": ("Entrevistas y reuniones con la familia, con orientaciones para el apoyo en el hogar.",
+                 "Se sugiere mantener la comunicación periódica con la familia."),
+    "curricular": ("Lenguaje y Matemática", "Se sugiere mantener el apoyo curricular en estas asignaturas."),
+    "social": ("Actividades de trabajo colaborativo e integración con sus pares.",
+               "Se sugiere continuar promoviendo su participación en actividades grupales."),
+}
+
+
+def completar_filas_apoyo(campos: list[Campo], valores: dict[int, object], profesionales=None) -> None:
+    """Punto III: completa las filas de apoyo (personal, medios, organizativo, familiar, social)."""
+    profs = [p.profesion for p in (profesionales or []) if p.profesion and "Profesor" not in p.profesion]
+    for c in campos:
+        et = norm(c.etiqueta)
+        fila, _, col = et.partition(" · ")
+        fila = re.sub(r"(es|s)$", "", fila) if fila not in FILAS_APOYO else fila
+        fila = {"personale": "personal", "organizativo": "organizativo", "familiar": "familiar"}.get(fila, fila)
+        if fila not in FILAS_APOYO:
+            continue
+        desc, obs = FILAS_APOYO[fila]
+        if fila == "personal" and profs:
+            desc = "Apoyo especializado de: " + ", ".join(dict.fromkeys(profs)) + ", en aula común y aula de recursos."
+        if c.tipo == "texto" and not col and not valores.get(c.idx):
+            valores[c.idx] = desc
+        elif c.tipo == "texto" and col == "efectividad" and not valores.get(c.idx):
+            valores[c.idx] = EFECTIVIDAD_CURRICULAR
+        elif c.tipo == "texto" and col and col != "efectividad" and not valores.get(c.idx):
+            valores[c.idx] = obs  # columna de observaciones
+        elif c.tipo == "casilla" and col == "si":
+            valores[c.idx] = True
+        elif c.tipo == "casilla" and col == "no":
+            valores[c.idx] = False

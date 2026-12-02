@@ -92,7 +92,9 @@ if st.button("3. Generar apartados del FUR", type="primary", disabled=not archiv
     ea = fc.unir_estados(leidos)
     valores = fc.proponer_valores(campos, ea)
     profesionales = fc.completar_reglas(campos, ea, valores, tipo, n_archivos=len(leidos))
+    fc.redactar_campos(campos, ea, valores, tipo, n_archivos=len(leidos))
     fc.completar_evaluacion_apoyos(campos, ea, valores, tipo)
+    fc.completar_filas_apoyo(campos, valores, profesionales)
     for c in campos:  # año actual por defecto
         if c.clave == "anio" and c.idx not in valores:
             a = str(dt.date.today().year)
