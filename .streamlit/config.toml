@@ -6,3 +6,11 @@ maxUploadSize = 50
 
 [client]
 toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#22a55a"
+backgroundColor = "#fbfdfb"
+secondaryBackgroundColor = "#eefaf2"
+textColor = "#1f2937"
+font = "sans serif"
